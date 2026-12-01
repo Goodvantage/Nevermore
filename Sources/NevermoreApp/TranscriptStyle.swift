@@ -369,24 +369,38 @@ extension TranscriptView {
 
         // Compact rows have no column to show the time in.
         for location in Set([hoverMessageLocation, caretMessageLocation].compactMap { $0 }) where metrics.gutter > 0 && location < storage.length && NSLocationInRange(location, visible) {
-            guard let time = storage.attribute(.nevermoreGutterTime, at: location, effectiveRange: nil) as? String, let line = lineRect(at: location) else { continue }
-            let glyph = layout.glyphIndexForCharacter(at: location)
-            let baseline = line.minY + layout.location(forGlyphAt: glyph).y
-            // Right-aligned in the column, shrunk rather than spilling into the text.
-            let room = origin.x - 8 - left
-            var font = NSFont.monospacedDigitSystemFont(ofSize: metrics.detailSize, weight: .regular)
-            let natural = NSAttributedString(string: time, attributes: [.font: font]).size().width
-            if natural > room {
-                let size = (metrics.detailSize * room / natural).rounded(.down)
-                guard size >= 8 else { continue }
-                font = .monospacedDigitSystemFont(ofSize: size, weight: .regular)
-            }
-            let text = NSAttributedString(string: time, attributes: [.font: font, .foregroundColor: NSColor.themeTertiaryText])
-            // Beside a picture or card that starts the message, at its top
-            // edge; on its baseline the time would sit at the picture's foot.
-            let top = AnimatedImageOverlay.attachmentFrame(at: location, layout: layout, origin: origin).map { $0.minY + 1 } ?? baseline - font.ascender
-            text.draw(at: NSPoint(x: origin.x - 8 - text.size().width, y: top))
+            guard let gutter = gutterTime(at: location) else { continue }
+            gutter.text.draw(at: gutter.frame.origin)
         }
+    }
+
+    /// The hover or caret time and the rectangle it occupies in view
+    /// coordinates. Attachment bounds can start above the line fragment, so
+    /// drawing and invalidation must both follow the time's real frame.
+    func gutterTime(at location: Int) -> (text: NSAttributedString, frame: NSRect)? {
+        guard metrics.gutter > 0, let storage = textStorage, location < storage.length,
+              let time = storage.attribute(.nevermoreGutterTime, at: location, effectiveRange: nil) as? String,
+              let layout = layoutManager else { return nil }
+        let glyph = layout.glyphIndexForCharacter(at: location)
+        guard glyph < layout.numberOfGlyphs else { return nil }
+        let origin = textContainerOrigin
+        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil, withoutAdditionalLayout: true).offsetBy(dx: origin.x, dy: origin.y)
+        let baseline = line.minY + layout.location(forGlyphAt: glyph).y
+        // Right-aligned in the column, shrunk rather than spilling into the text.
+        let room = origin.x - 8 - readingColumnInset
+        var font = NSFont.monospacedDigitSystemFont(ofSize: metrics.detailSize, weight: .regular)
+        let natural = NSAttributedString(string: time, attributes: [.font: font]).size().width
+        if natural > room {
+            let size = (metrics.detailSize * room / natural).rounded(.down)
+            guard size >= 8 else { return nil }
+            font = .monospacedDigitSystemFont(ofSize: size, weight: .regular)
+        }
+        let text = NSAttributedString(string: time, attributes: [.font: font, .foregroundColor: NSColor.themeTertiaryText])
+        // Beside a picture or card that starts the message, at its top
+        // edge; on its baseline the time would sit at the picture's foot.
+        let top = AnimatedImageOverlay.attachmentFrame(at: location, layout: layout, origin: origin).map { $0.minY + 1 } ?? baseline - font.ascender
+        let size = text.size()
+        return (text, NSRect(x: origin.x - 8 - size.width, y: top, width: size.width, height: size.height))
     }
 
     /// The pill of the reaction chip at `range`, in view coordinates: one

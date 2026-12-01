@@ -270,6 +270,14 @@ import RavenProtocol
             modes.selectedSegment = 1; _ = NSApp.sendAction(modes.action!, to: modes.target, from: modes)
             try await Task.sleep(for: .milliseconds(50))
             check("switching back to Markdown retains visual edits", markdown.string.contains("visual addition"))
+            // One line at a time, as typed: the reveal follows each edit.
+            let typedFrom = markdown.string.utf16.count
+            markdown.setSelectedRange(NSRange(location: typedFrom, length: 0))
+            for _ in 0..<20 { markdown.insertText("\n\nline", replacementRange: markdown.selectedRange()) }
+            try await Task.sleep(for: .milliseconds(50))
+            let followed = MarkdownCaretSelfChecks.caretLineIsVisible(in: markdown) && (markdown.enclosingScrollView?.contentView.bounds.minY ?? 0) > 0
+            markdown.insertText("", replacementRange: NSRange(location: typedFrom, length: markdown.string.utf16.count - typedFrom))
+            check("the Markdown editor sheet scrolls to text typed below its last visible line", followed)
             markdown.insertText("\n\nsource tail", replacementRange: NSRange(location: markdown.string.utf16.count, length: 0))
             button("Use Text", in: sourceSheet)?.performClick(nil)
             let saved = try await sourceTask.value

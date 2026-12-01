@@ -11,6 +11,7 @@ import NevermoreCore
     private let composer = ComposerView()
     private let source = MarkdownEditorState()
     private let sourceHost: NSHostingView<MarkdownEditorSurface>
+    private let caretFollower: MarkdownCaretFollower
     private let visualScroll = NSScrollView()
     private let status = NSTextField(labelWithString: "")
     private let modes = NSSegmentedControl(labels: ["Visual", "Markdown"], trackingMode: .selectOne, target: nil, action: nil)
@@ -29,6 +30,7 @@ import NevermoreCore
         baselineDocument = document
         visualBaseline = NativeRichText.attributedString(document: document, revealSpoilers: true)
         sourceHost = NSHostingView(rootView: MarkdownEditorSurface(state: source))
+        caretFollower = MarkdownCaretFollower(host: sourceHost)
         sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 470), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init()
         source.owner = self
@@ -249,6 +251,7 @@ import NevermoreCore
     private func finish(_ result: String?) {
         guard !finished else { return }; finished = true
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
+        caretFollower.invalidate()
         ComposerEditorLifetime.unregister(sheet)
         if let child = sheet.attachedSheet { sheet.endSheet(child, returnCode: .cancel); child.orderOut(nil) }
         sheet.sheetParent?.endSheet(sheet); sheet.orderOut(nil)

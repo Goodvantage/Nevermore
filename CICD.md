@@ -104,6 +104,14 @@ and workflow files, even though the forge's history is not published.
   its build trees when it finishes. It needs Xcode 26 or later (the
   macOS 26 SDK). SwiftPM builds with explicit per-arch triples so
   availability matches the packaged app's deployment target.
+- `xcode-current` belongs only to a runner whose account is logged into an
+  unlocked graphical session, today mac-mini-1 alone: the native check
+  starts the app in that login. The forge's other Macs execute as a
+  LaunchDaemon account with no graphical session; they carry
+  `macos-arm64` only, for headless jobs such as GoodDrive's. Never add
+  `xcode-current` to a runner before its account has that login. If one
+  carries it anyway, the workflow's session check fails at once, before
+  the build.
 - SwiftPM runs with `--disable-keychain` in CI, including the app's
   universal build (`CI=true` in `build-app.sh`). All dependencies are
   public, and a LaunchDaemon cannot answer SwiftPM credential prompts.

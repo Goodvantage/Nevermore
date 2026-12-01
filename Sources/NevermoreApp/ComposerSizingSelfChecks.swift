@@ -1,4 +1,5 @@
 import AppKit
+import NevermoreCore
 
 @MainActor enum ComposerSizingSelfChecks {
     static func run(app: AppDelegate) -> [(String, Bool)] {
@@ -38,6 +39,58 @@ import AppKit
         results.append(("manual height is bounded by the conversation", controller.composerGlass.frame.height <= (controller.contentController?.view.bounds.height ?? 0) * 0.6 + 2))
         controller.composerResizeHandle.onReset?()
         results.append(("reset restores automatic sizing", controller.manualComposerHeight == nil && abs(height("") - threeLines) < 1))
+        return results
+    }
+
+    /// Markdown source grows the composer by the engine's own line height,
+    /// so a draft below the height cap never scrolls inside it.
+    static func runMarkdown(in owner: ConversationWindow) async -> [(String, Bool)] {
+        guard let session = owner.session, let channel = owner.channel else { return [("Markdown sizing fixture has a conversation", false)] }
+        var results: [(String, Bool)] = []
+        do {
+            let original = try await session.store.draft(channelID: channel.id)
+            // A previous fixture's draft restore loads asynchronously and
+            // would switch the composer back to Visual mode.
+            try await Task.sleep(for: .milliseconds(150))
+            owner.inlineComposer.switchMode(.markdown)
+            try await Task.sleep(for: .milliseconds(50))
+            guard owner.inlineComposer.mode == .markdown, let source = owner.inlineComposer.textView, let scroll = source.enclosingScrollView, let document = scroll.documentView else { return [("Markdown sizing fixture mounts the source editor", false)] }
+            func settle() async throws {
+                try await Task.sleep(for: .milliseconds(40))
+                owner.window?.contentView?.layoutSubtreeIfNeeded()
+            }
+            func fitsUnscrolled() -> Bool { scroll.contentView.bounds.minY == 0 && document.frame.height <= scroll.contentView.bounds.height + 0.5 }
+            source.insertText("", replacementRange: NSRange(location: 0, length: source.string.utf16.count))
+            try await settle()
+            var fits = true
+            for line in 0..<12 {
+                source.insertText(line == 0 ? "line" : "\nline", replacementRange: NSRange(location: source.string.utf16.count, length: 0))
+                try await settle()
+                if owner.composerHeight.constant < ComposerMetrics.maximumHeight { fits = fits && fitsUnscrolled() }
+            }
+            results.append(("a Markdown draft below the height cap fits without scrolling", fits))
+            results.append(("Markdown lines grow the composer to its height cap", owner.composerHeight.constant == ComposerMetrics.maximumHeight))
+            // A window that opens on a saved Markdown draft measures it before
+            // the engine has styled it.
+            await owner.saveTask?.value
+            let loaded = (1...6).map { "row \($0)" }.joined(separator: "\n")
+            try await session.save(Draft(channelID: channel.id, editorState: DraftEditorState(mode: .markdown, source: loaded, selection: 0, selectionLength: 0)))
+            let fresh = ConversationWindow(app: owner.app, session: session, lastFrameAutosaveName: nil)
+            owner.app.windows.append(fresh)
+            defer { fresh.close() }
+            fresh.select(channel); fresh.showWindow(nil)
+            await fresh.loadTask?.value; await fresh.renderTask?.value
+            try await Task.sleep(for: .milliseconds(250))
+            fresh.window?.contentView?.layoutSubtreeIfNeeded()
+            if let freshSource = fresh.inlineComposer.textView, let freshScroll = freshSource.enclosingScrollView, let freshDocument = freshScroll.documentView {
+                results.append(("a window opening on a Markdown draft sizes it to fit without scrolling",
+                                fresh.inlineComposer.mode == .markdown && freshSource.string == loaded && freshScroll.contentView.bounds.minY == 0
+                                && freshDocument.frame.height <= freshScroll.contentView.bounds.height + 0.5 && fresh.composerHeight.constant > ComposerMetrics.minimumHeight))
+            } else { results.append(("a window opening on a Markdown draft mounts its source editor", false)) }
+            await owner.saveTask?.value
+            try await session.save(original ?? Draft(channelID: channel.id))
+            owner.restoreDraft()
+        } catch { results.append(("Markdown sizing fixture: \(error.localizedDescription)", false)) }
         return results
     }
 }

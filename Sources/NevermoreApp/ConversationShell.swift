@@ -779,7 +779,7 @@ extension ConversationWindow {
         let current = transcriptScroll.contentInsets
         guard abs(current.top - top) > 0.5 || abs(current.bottom - bottom) > 0.5 else { return }
         transcriptScroll.contentInsets = NSEdgeInsets(top: top, left: 0, bottom: bottom, right: 0)
-        transcriptScroll.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: bottom - 8, right: 0)
+        // AppKit already insets the scroller track by the content insets.
         // Nothing announces new insets. The keeper keeps the reader's line
         // above a composer that grew, or the newest message when following.
         viewportKeeper.viewportDidChange()
@@ -788,13 +788,11 @@ extension ConversationWindow {
     func updateComposerHeight() {
         guard composerHeight != nil else { return }
         let content: CGFloat
-        if inlineComposer.mode == .markdown, let text = inlineComposer.textView {
-            // Measuring plain source avoids forcing the engine's TextKit 2
-            // editor into TextKit 1 compatibility mode.
-            let width = text.bounds.width - text.textContainerInset.width * 2 - (text.textContainer?.lineFragmentPadding ?? 0) * 2
-            guard width > 0, let font = text.font else { return }
-            content = (text.string as NSString).boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height + text.textContainerInset.height * 2
+        if inlineComposer.mode == .markdown {
+            // The engine's paragraph spacing makes a source line taller than
+            // its font, so measure its own layout, not the plain string.
+            guard let measured = inlineComposer.sourceHeight(upTo: ComposerMetrics.maximumHeight) else { return }
+            content = measured
         } else {
             guard let layout = composer.layoutManager, let container = composer.textContainer else { return }
             layout.ensureLayout(for: container)

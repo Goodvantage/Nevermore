@@ -29,6 +29,7 @@ import RavenProtocol
             row("bot", "admin@example.invalid", "2026-11-06 09:00:30.000000", "<p>Bot report.</p>", extra: ["is_bot_message": .number(1), "bot": .string("hours-bot")]),
             row("answer", "alice@example.invalid", "2026-11-06 09:01:00.000000", "<p>Answering Bob.</p>", extra: ["is_reply": .bool(true), "linked_message": .string("nextDay")]),
             row("upload", "bob@example.invalid", "2026-11-06 09:05:00.000000", "", type: "File", extra: ["file": .string("/files/report.pdf")]),
+            row("uploadContinued", "bob@example.invalid", "2026-11-06 09:05:30.000000", "", type: "File", extra: ["file": .string("/files/continued.pdf")]),
             row("photo", "alice@example.invalid", "2026-11-06 09:06:00.000000", "", type: "Image", extra: ["file": .string("/files/pic.png")]),
             // Answers a message outside the loaded window; Raven's copy of it
             // names the author, and its plain text holds a spoiler.
@@ -251,6 +252,22 @@ import RavenProtocol
             transcript.hoverMessageLocation = nil
             check("avatars draw in the column beside headers", avatarInk > 40)
             check("a continued message shows its time in the column only while pointed at", idle == 0 && hovered > 10)
+            if let continued = range("uploadContinued"),
+               let attachment = storage.attribute(.attachment, at: continued.location, effectiveRange: nil) as? NSTextAttachment {
+                let original = attachment.bounds
+                defer {
+                    attachment.bounds = original
+                    layout.ensureLayout(for: container)
+                }
+                // An attachment can start above its line fragment. Hover
+                // invalidation must cover the time drawn beside that edge.
+                attachment.bounds = NSRect(x: original.minX, y: original.minY + 10, width: original.width, height: original.height)
+                layout.ensureLayout(for: container)
+                if let time = transcript.gutterTime(at: continued.location), let invalidation = transcript.gutterTimeInvalidationRect(at: continued.location) {
+                    check("gutter time invalidation covers an attachment time above its line",
+                          NSContainsRect(invalidation, time.frame))
+                } else { check("continued attachment time fixture exists", false) }
+            } else { check("continued attachment fixture exists", false) }
         } else { check("pixel fixture ranges exist", false) }
 
         // Attachments open on click: a file's card and an image's picture
@@ -261,7 +278,7 @@ import RavenProtocol
         storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             if let url = value as? URL, url.scheme == "nevermore-attachment" { previewLinks.append((range, url)) }
         }
-        check("file and image messages carry one preview link each, on the card and the picture", previewLinks.count == 2 && previewLinks.filter { $0.url.pathComponents.last == "upload" }.count == 1 && previewLinks.filter { $0.url.pathComponents.last == "photo" }.count == 1)
+        check("file and image messages carry one preview link each, on the card and the picture", previewLinks.count == 3 && previewLinks.filter { $0.url.pathComponents.last == "upload" }.count == 1 && previewLinks.filter { $0.url.pathComponents.last == "uploadContinued" }.count == 1 && previewLinks.filter { $0.url.pathComponents.last == "photo" }.count == 1)
         check("the file card and the picture are the click targets", previewLinks.allSatisfy { $0.range.length == 1 && storage.attribute(.attachment, at: $0.range.location, effectiveRange: nil) != nil })
         if let target = previewLinks.first(where: { $0.url.pathComponents.last == "upload" }) {
             _ = controller.textView(transcript, clickedOnLink: target.url, at: target.range.location)

@@ -51,6 +51,9 @@ import NevermoreCore
             for (label, result) in ComposerSizingSelfChecks.run(app: app) { check(result, label) }
             for (label, result) in await composerFormattingChecks(in: first) { check(result, label) }
             for (label, result) in await InlineComposerSelfChecks.run(in: first) { check(result, label) }
+            for (label, result) in await MarkdownCaretSelfChecks.run(in: first) { check(result, label) }
+            for (label, result) in await ComposerSizingSelfChecks.runMarkdown(in: first) { check(result, label) }
+            for (label, result) in await MarkdownCaretSelfChecks.runLargePaste(in: first) { check(result, label) }
             do { for (label, result) in try await GIFPickerSelfChecks.run(app: app) { check(result, label) } }
             catch { check(false, "GIF picker and shortcut checks: \(error.localizedDescription)") }
             print("Native composer self-check: \(failures.isEmpty ? "PASS" : "FAIL") (\(failures.count) failures)")
@@ -363,6 +366,9 @@ import NevermoreCore
         for (label, result) in ComposerSizingSelfChecks.run(app: app) { check(result, label) }
         for (label, result) in await composerFormattingChecks(in: first) { check(result, label) }
         for (label, result) in await InlineComposerSelfChecks.run(in: first) { check(result, label) }
+        for (label, result) in await MarkdownCaretSelfChecks.run(in: first) { check(result, label) }
+        for (label, result) in await ComposerSizingSelfChecks.runMarkdown(in: first) { check(result, label) }
+        for (label, result) in await MarkdownCaretSelfChecks.runLargePaste(in: first) { check(result, label) }
         do { for (label, result) in try await ConversationDropSelfChecks.run(app: app) { check(result, label) } }
         catch { check(false, "conversation file drops: \(error.localizedDescription)") }
         do { for (label, result) in try await UpdateSelfChecks.run(app: app) { check(result, label) } }

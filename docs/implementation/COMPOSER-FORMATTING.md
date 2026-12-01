@@ -76,6 +76,16 @@ Visual uses the native rich-text adapter; Markdown hosts
 wiki-link transformations, syntax hiding, and smart input. The image service
 performs no loading. No browser or remote editing service is involved.
 
+The engine nests its text view inside a container document view, where TextKit
+2's `scrollRangeToVisible` does nothing. Both source surfaces therefore reveal
+the caret, or the end of a selection being extended, themselves after each edit
+and each keyboard move, as a native text view would. Select All and mouse
+selection keep the engine's own scrolling. When a classic scroll bar appears
+mid-layout and leaves the engine's document view out of step with its text,
+the reveal re-stacks it first. The inline composer grows with the engine's own
+line height up to its cap, and the source keeps no extra space below its last
+line.
+
 Source clipboard commands use literal text, not the library's rich HTML/RTF copy
 or whitespace-normalizing smart paste. Source drops accept text only. This keeps
 code whitespace intact and avoids invoking an HTML image importer during Copy.

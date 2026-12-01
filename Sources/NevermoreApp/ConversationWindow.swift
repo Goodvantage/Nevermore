@@ -347,15 +347,22 @@ import NevermoreCore
     /// shows its time in the avatar column while either points at it.
     var hoverMessageLocation: Int? { didSet { if oldValue != hoverMessageLocation { invalidateGutterTime(oldValue); invalidateGutterTime(hoverMessageLocation) } } }
     var caretMessageLocation: Int? { didSet { if oldValue != caretMessageLocation { invalidateGutterTime(oldValue); invalidateGutterTime(caretMessageLocation) } } }
-    /// Redraws only the first line of a message, where its time appears.
-    private func invalidateGutterTime(_ location: Int?) {
-        guard let location, let storage = textStorage, location < storage.length,
-              storage.attribute(.nevermoreGutterTime, at: location, effectiveRange: nil) != nil, let layout = layoutManager else { return }
+    /// The view area to redraw when a message's gutter time appears or disappears.
+    func gutterTimeInvalidationRect(at location: Int) -> NSRect? {
+        guard let gutter = gutterTime(at: location), let layout = layoutManager else { return nil }
         let glyph = layout.glyphIndexForCharacter(at: location)
-        guard glyph < layout.numberOfGlyphs else { return }
-        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil, withoutAdditionalLayout: true)
+        guard glyph < layout.numberOfGlyphs else { return nil }
+        let origin = textContainerOrigin
+        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil, withoutAdditionalLayout: true).offsetBy(dx: origin.x, dy: origin.y)
         // The time sits left of the text container, in the avatar column.
-        setNeedsDisplay(NSRect(x: bounds.minX, y: line.minY + textContainerOrigin.y - 2, width: bounds.width, height: line.height + 4))
+        // Its attachment can start above the line fragment; redraw the
+        // union so a partial hover/caret update cannot clip the time.
+        let dirty = line.union(gutter.frame).insetBy(dx: -2, dy: -2)
+        return NSRect(x: bounds.minX, y: dirty.minY, width: bounds.width, height: dirty.height)
+    }
+    private func invalidateGutterTime(_ location: Int?) {
+        guard let location, let rect = gutterTimeInvalidationRect(at: location) else { return }
+        setNeedsDisplay(rect)
     }
     /// Text starts right of the avatar column and ends one reading inset
     /// from the right edge. NSTextView insets both sides equally, so the

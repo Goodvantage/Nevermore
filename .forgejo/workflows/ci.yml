@@ -15,16 +15,20 @@ permissions:
   contents: read
 
 # One run per ref/PR at a time; superseded runs on an outdated diff are
-# worthless, and the forge has a single Mac.
+# worthless, and a single runner can execute this job.
 concurrency:
   group: native-mac-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
-    # mac-mini-1 is the forge's only macOS runner. It executes jobs directly
-    # on the host, as the runner account on a persistent machine, with no VM
-    # in between. Never let untrusted fork code onto it.
+    # The job executes directly on the host, as the runner account on a
+    # persistent machine, with no VM in between. Never let untrusted fork
+    # code onto it. xcode-current selects mac-mini-1 alone: the native check
+    # starts the app in the runner account's graphical login, so only a runner
+    # whose account is logged into an unlocked graphical session may carry
+    # that label. The forge's other Macs run as a LaunchDaemon account
+    # without one and carry macos-arm64 only.
     runs-on:
       - macos-arm64
       - xcode-current
@@ -73,20 +77,28 @@ jobs:
             echo "::error::The macOS SDK in $dir is $sdk; Nevermore needs the macOS 26 SDK (Xcode 26) or later."
             exit 1
           fi
-      - name: Report native session context
+      - name: Require a graphical login
         run: |
+          # The native check starts the app through an agent in the runner
+          # user's GUI login. A runner without one fails that check minutes
+          # later; stop here instead, before the build, and name the cause.
           uid="$(id -u)"
           echo "Runner UID: $uid; console UID: $(stat -f %u /dev/console)"
           if launchctl print "gui/$uid" >/dev/null 2>&1; then
             echo 'Runner user has a GUI login domain.'
           else
-            echo 'Runner user has no GUI login domain; native keyboard-focus checks need one.'
+            echo "::error::This runner's account has no GUI login, so it cannot run the native checks. Remove its xcode-current label: only a runner whose account is logged into an unlocked graphical session may carry it (CICD.md)."
+            exit 1
           fi
       - name: Check browser callback isolation
         run: |
           xcrun swiftc -parse-as-library -swift-version 6 -target "$(uname -m)-apple-macos26.0" Sources/NevermoreApp/BrowserAuthenticationCallback.swift Sources/NevermoreApp/BrowserAuthenticationSelfChecks.swift scripts/check-browser-auth.swift -o "$RUNNER_TEMP/nevermore-browser-auth-check"
           "$RUNNER_TEMP/nevermore-browser-auth-check"
       - name: Build and test
+        # Unbuffered output: through a pipe, a test process writes 16-64 KiB
+        # blocks, so a hang would hide which tests had started.
+        env:
+          NSUnbufferedIO: "YES"
         run: swift test --disable-keychain --triple "$(uname -m)-apple-macosx26.0"
       - name: Check performance driver ownership
         run: python3 scripts/test-performance-driver.py

@@ -86,6 +86,11 @@ import RavenProtocol
             return controller.rect(for: last.0).maxY <= readableMaxY + 1 && controller.isFollowing
         }
         check("the viewport fixture opens on its newest message", controller.messageRanges.count == count && showsNewest() && transcript.bounds.height > clip.bounds.height * 3)
+        let pane = controller.transcriptScroll
+        pane.scrollerStyle = .overlay
+        settle()
+        let trackBottom = pane.verticalScroller.map { pane.bounds.maxY - $0.frame.maxY } ?? -.infinity
+        check("the scrollbar track reaches the bottom of the readable transcript", abs(trackBottom - pane.contentInsets.bottom) < 1)
 
         resize(height: 520)
         check("a shorter window keeps the newest message above the composer", showsNewest())
@@ -316,7 +321,6 @@ import RavenProtocol
 
         // A legacy scroller takes width when it appears, so the text wraps
         // once more while it is being placed for the new shape.
-        let pane = controller.transcriptScroll
         pane.scrollerStyle = .legacy
         controller.select(short)
         await controller.loadTask?.value; await controller.renderTask?.value

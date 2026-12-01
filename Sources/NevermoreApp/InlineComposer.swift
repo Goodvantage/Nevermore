@@ -19,6 +19,7 @@ import NevermoreCore
     private var observer: NSObjectProtocol?
     private var selectionObserver: NSObjectProtocol?
     private var keys: Any?
+    private var caretFollower: MarkdownCaretFollower?
 
     init(owner: ConversationWindow) { self.owner = owner }
 
@@ -50,6 +51,7 @@ import NevermoreCore
         ])
         host.isHidden = true
         host.setAccessibilityLabel("Markdown message source")
+        caretFollower = MarkdownCaretFollower(host: host)
         observer = NotificationCenter.default.addObserver(forName: NSText.didChangeNotification, object: nil, queue: .main) { [weak self] note in
             let object = note.object as? NSTextView
             MainActor.assumeIsolated {
@@ -97,6 +99,23 @@ import NevermoreCore
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
         if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver); self.selectionObserver = nil }
         if let keys { NSEvent.removeMonitor(keys); self.keys = nil }
+        caretFollower?.invalidate(); caretFollower = nil
+    }
+
+    /// The laid-out source's height with its insets, measured no further than
+    /// `limit`: TextKit 2 lays out from the top, so a long draft costs only
+    /// what the composer can show. Never touches `layoutManager`, which would
+    /// switch the engine's editor to TextKit 1.
+    func sourceHeight(upTo limit: CGFloat) -> CGFloat? {
+        guard let text = textView, let layout = text.textLayoutManager,
+              text.bounds.width > text.textContainerInset.width * 2 else { return nil }
+        let insets = text.textContainerInset.height * 2
+        var bottom: CGFloat = 0
+        layout.enumerateTextLayoutFragments(from: layout.documentRange.location, options: [.ensuresLayout, .ensuresExtraLineFragment]) { fragment in
+            bottom = fragment.layoutFragmentFrame.maxY
+            return bottom + insets < limit
+        }
+        return bottom + insets
     }
 
     func configureSource() {
