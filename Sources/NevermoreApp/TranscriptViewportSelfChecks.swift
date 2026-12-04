@@ -196,6 +196,19 @@ import RavenProtocol
         await inspector.waitUntilLoaded(); settle()
         check("the thread root header follows a rename without reopening",
               renamedHeader.hasPrefix("Renamed Thread Author") && !renamedHeader.hasPrefix(originalRootName))
+        // The inspector renders through the session's parsed-document cache:
+        // a second render of the same replies parses nothing. The parse
+        // counter exists in DEBUG builds only; a Release build says so.
+#if DEBUG
+        RichTextCodec.parseCount = 0
+#endif
+        inspector.render()
+        await inspector.waitUntilLoaded(); settle()
+#if DEBUG
+        check("the thread inspector re-render does not re-parse its replies", RichTextCodec.parseCount == 0)
+#else
+        print("SKIP thread inspector re-parse check: the parse counter exists in DEBUG builds only")
+#endif
         resize(height: 520)
         check("a shorter window keeps the newest thread reply in view", showsNewestReply())
         // The inspector opens at a preferred width that a divider drag

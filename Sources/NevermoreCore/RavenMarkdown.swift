@@ -24,6 +24,14 @@ public enum RavenMarkdown {
         return document
     }
 
+    /// The outgoing document for a Markdown draft: the parsed document with
+    /// plain web addresses linked, matching what Visual mode links before
+    /// sending. The parser itself stays pure so source export and its
+    /// round-trip checks compare the reader's text, not the link pass.
+    public static func linkedDocument(from source: String) throws -> RichDocument {
+        try document(from: source).linkingWebAddresses()
+    }
+
     public static func source(from document: RichDocument) throws -> String {
         guard document.canEdit else { throw RichTextError.unsafeEdit }
         try validateBounds(document.nodes)
@@ -58,6 +66,35 @@ public enum RavenMarkdown {
             }
             guard bytes <= RichTextCodec.maximumBytes else { throw RichTextError.tooLarge }
         }
+    }
+
+    /// Escapes selected inline text so a formatting command's markers are not
+    /// read as markup and the reader's characters survive the round trip.
+    /// `insideHTML` additionally escapes what an HTML tag wrapper would
+    /// interpret, for the commands that wrap the selection in a tag.
+    public static func literalInlineText(_ text: String, insideHTML: Bool) -> String {
+        let characters = Array(text)
+        var result = ""
+        result.reserveCapacity(text.utf8.count)
+        for (index, character) in characters.enumerated() {
+            switch character {
+            case "\\": result += "\\\\"
+            case "`": result += "\\`"
+            case "*": result += "\\*"
+            case "_": result += "\\_"
+            case "[": result += "\\["
+            case "]": result += "\\]"
+            case "~": result += "\\~"
+            case "<": result += insideHTML ? "&lt;" : "\\<"
+            case ">": result += insideHTML ? "&gt;" : "\\>"
+            case "&":
+                if insideHTML { result += "&amp;" }
+                else if startsEntity(characters[(index + 1)...]) { result += "\\&" }
+                else { result.append(character) }
+            default: result.append(character)
+            }
+        }
+        return result
     }
 
     private static func render(_ node: any Markup, depth: Int, count: inout Int, header: Bool = false, alignments: [Table.ColumnAlignment?] = []) throws -> String {
@@ -254,7 +291,8 @@ public enum RavenMarkdown {
     }
 
     /// True when `&` followed by these characters would read as an entity
-    /// reference such as `&amp;` or `&#124;`.
+    /// reference such as `&amp;` or `&#124;`. `following` is an
+    /// `ArraySlice<Character>` so callers can pass `characters[(index + 1)...]`.
     private static func startsEntity(_ following: ArraySlice<Character>) -> Bool {
         let name = following.prefix { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "#") }
         return !name.isEmpty && name.count <= 32 && following.dropFirst(name.count).first == ";"

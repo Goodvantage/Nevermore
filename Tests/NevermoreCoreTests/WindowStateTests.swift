@@ -41,3 +41,25 @@ import Testing
     #expect(decoded.location.channelID == "general")
     #expect(decoded.version == 1)
 }
+
+@Test func lastConversationRoundTripsAndClearsOnlyItsAccount() {
+    let suite = "LastConversationTests-\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suite) else { Issue.record("Could not create a defaults suite."); return }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    #expect(LastConversationStore.load(from: defaults) == nil)
+    let account = UUID()
+    LastConversationStore.save(LastConversation(accountID: account, channelID: "engineering"), to: defaults)
+    #expect(LastConversationStore.load(from: defaults) == LastConversation(accountID: account, channelID: "engineering"))
+    // A malformed account string is ignored rather than crashing.
+    defaults.set(Data("not-a-uuid".utf8), forKey: "lastConversation")
+    #expect(LastConversationStore.load(from: defaults) == nil)
+    defaults.set(Data(#"{"accountID":"not-a-uuid","channelID":"general"}"#.utf8), forKey: "lastConversation")
+    #expect(LastConversationStore.load(from: defaults) == nil)
+    defaults.set("legacy string", forKey: "lastConversation")
+    #expect(LastConversationStore.load(from: defaults) == nil && defaults.object(forKey: "lastConversation") == nil)
+    LastConversationStore.save(LastConversation(accountID: account, channelID: "engineering"), to: defaults)
+    LastConversationStore.clear(accountID: UUID(), from: defaults)
+    #expect(LastConversationStore.load(from: defaults)?.channelID == "engineering")
+    LastConversationStore.clear(accountID: account, from: defaults)
+    #expect(LastConversationStore.load(from: defaults) == nil)
+}

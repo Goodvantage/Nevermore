@@ -205,6 +205,52 @@ import NevermoreCore
         paged.pager.hasMore = true
         paged.updateChrome()
 
+        // MARK: Selection follows its record across reloads
+        // A reload keeps the selected row indexes, so rows arriving or leaving
+        // above a selection would move Open, Actions… and Mark Selected Read
+        // onto another record.
+        // Channel IDs without letters, so the filter below matches content only.
+        func record(_ name: String, channel: String = "k1", _ content: String) -> JSONValue {
+            .object(["name": .string(name), "channel_id": .string(channel), "content": .string(content)])
+        }
+        let ordered = CollectionWindow(owner: owner, title: "Selection self-check", records: [record("a", "apple"), record("b", "banana"), record("c", "cherry")], kind: .messages, source: nil)
+        func select(_ name: String) {
+            if let index = ordered.records.firstIndex(where: { $0["name"].string == name }) { ordered.table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false) }
+        }
+        select("b")
+        let reordered = ordered.apply(rows: [record("n", "new"), record("a", "apple"), record("b", "banana"), record("c", "cherry")], generation: ordered.pager.generation, refresh: true)
+        check("a refresh keeps the selection on its record when rows arrive above it") { reordered && ordered.selected?["name"].string == "b" }
+        select("b")
+        ordered.search.stringValue = "e"
+        ordered.applySearch()
+        // "e" keeps new, apple and cherry: cherry now sits where banana was.
+        check("a filter that hides the selected record leaves no other record selected") { ordered.records.count == 3 && ordered.selected == nil }
+        ordered.search.stringValue = ""
+        ordered.applySearch()
+        _ = ordered.apply(rows: [record("x", channel: "k2", "elsewhere"), record("a", "apple"), record("b", "banana")], generation: ordered.pager.generation, refresh: true)
+        select("b")
+        session.revokedChannels.insert("k2")
+        ordered.restrictRevoked()
+        session.revokedChannels.remove("k2")
+        check("removing a revoked row above the selection keeps it on its record") { ordered.records.count == 2 && ordered.selected?["name"].string == "b" }
+        // restrictRevoked runs on every account change, so it must re-render
+        // rows even when nothing was revoked: a sender name loaded later
+        // replaces nothing on screen otherwise.
+        _ = ordered.apply(rows: [.object(["name": .string("o"), "channel_id": .string("k1"), "content": .string("owned"), "owner": .string("late@example.com")])], generation: ordered.pager.generation, refresh: true)
+        // Cells exist only in a window on screen.
+        ordered.window?.orderFront(nil)
+        func ownerLabel() -> String? {
+            ordered.window?.contentView?.layoutSubtreeIfNeeded()
+            return (ordered.table.view(atColumn: 0, row: 0, makeIfNecessary: false) as? CollectionRowCell)?.accessibilityLabel()
+        }
+        let unnamed = ownerLabel()
+        session.userNames["late@example.com"] = "Late Name"
+        ordered.restrictRevoked()
+        let renamed = ownerLabel()
+        session.userNames["late@example.com"] = nil
+        check("an account change without revocations still re-renders the rows") { unnamed.map { !$0.contains("Late Name") } == true && renamed?.contains("Late Name") == true }
+        ordered.close()
+
         // MARK: Privacy, closed-view and account guards
         session.revokedChannels.insert("collection-beta")
         staticCollection.restrictRevoked()
@@ -274,7 +320,7 @@ import NevermoreCore
                     }
                     return .object(["messages": .array(Array(rows.prefix(Int(arguments["limit"]?.nonnegativeCount ?? 0))))])
                 }
-                let page = try await session.notificationPage(channelID: parent.id)
+                let page = try await session.newestPage(channelID: parent.id)
                 let candidate = NotificationPolicy.nextNotification(in: page, user: session.account.user, seen: nil, notified: { _ in false })
                 check("a notification finds an incoming row behind a burst of the reader's own messages") {
                     candidate?.id == incomingID && page.allSatisfy { $0.channelID == parent.id }

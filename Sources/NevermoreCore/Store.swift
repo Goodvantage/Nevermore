@@ -360,7 +360,20 @@ public actor AccountStore {
             }
             query += " ORDER BY createdAt, id"
             let rows = try SQLRequest<Data>(literal: query).fetchAll(db)
-            return try rows.map { try Self.decode(SendOperation.self, from: $0) }
+            // A row this version cannot decode stays stored as it is and is
+            // left out, so it cannot stop every other send and read receipt;
+            // `unreadableOperationCount` reports it.
+            return rows.compactMap { try? Self.decode(SendOperation.self, from: $0) }
+        }
+    }
+
+    /// Pending sends whose stored payload this version cannot decode: a newer
+    /// build's state after a downgrade, or corruption. They stay stored as
+    /// they are; `operations` skips them so they cannot stop other sends.
+    public func unreadableOperationCount() async throws -> Int {
+        try await queue.read { db in
+            try Data.fetchAll(db, sql: "SELECT payload FROM operations WHERE state NOT IN ('acknowledged', 'cancelled')")
+                .filter { (try? Self.decode(SendOperation.self, from: $0)) == nil }.count
         }
     }
 
@@ -424,6 +437,23 @@ public actor AccountStore {
             try Self.replaceOperation(db, operation)
             return operation
         }
+    }
+
+    /// Removes a send from the outbox unsent (see `InkRules.canDiscard`), in
+    /// one transaction, so a flush that already claimed it cannot be
+    /// undercut, then reclaims the staged copies only it still held. Returns
+    /// nil when the send is missing or in flight.
+    public func discard(id: UUID) async throws -> SendOperation? {
+        let discarded = try await queue.write { db -> SendOperation? in
+            guard let data = try Data.fetchOne(db, sql: "SELECT payload FROM operations WHERE id = ?", arguments: [id.uuidString]) else { return nil }
+            var operation = try Self.decode(SendOperation.self, from: data)
+            guard InkRules.canDiscard(operation) else { return nil }
+            operation.state = .cancelled
+            try Self.replaceOperation(db, operation)
+            return operation
+        }
+        if discarded != nil { try? await pruneStaging() }
+        return discarded
     }
 
     public enum TakeBackResult: Sendable, Equatable {
@@ -529,13 +559,31 @@ public actor AccountStore {
     /// copies are retained unless the user explicitly discards them.
     public func pruneStaging(discarding ids: Set<UUID> = []) async throws {
         let candidates: [(String, String)] = try await queue.read { db in
-            let drafts = try Data.fetchAll(db, sql: "SELECT payload FROM drafts").map { try Self.decode(Draft.self, from: $0) }
-            let operations = try Data.fetchAll(db, sql: "SELECT payload FROM operations").map { try Self.decode(SendOperation.self, from: $0) }
+            // A payload this version cannot decode may still reference a
+            // staging file; rather than abort the whole cleanup, keep any file
+            // whose ID appears in the bytes of a draft or an unfinished send.
+            // A finished send never uploads again, so a file only finished
+            // rows name is reclaimed, readable or not.
+            var unreadable: [String] = [], unreadableFinished: [String] = []
+            func decoded<T: Decodable>(_ type: T.Type, _ data: Data, finished: Bool = false) -> T? {
+                if let value = try? Self.decode(type, from: data) { return value }
+                let text = String(decoding: data, as: UTF8.self)
+                if finished { unreadableFinished.append(text) } else { unreadable.append(text) }
+                return nil
+            }
+            func named(_ name: String, in payloads: [String]) -> Bool { payloads.contains { $0.range(of: name, options: .caseInsensitive) != nil } }
+            let finishedStates: Set<String> = [SendState.acknowledged.rawValue, SendState.cancelled.rawValue]
+            let drafts = try Data.fetchAll(db, sql: "SELECT payload FROM drafts").compactMap { decoded(Draft.self, $0) }
+            let operations = try Row.fetchAll(db, sql: "SELECT state, payload FROM operations").compactMap { row -> SendOperation? in
+                let state: String = row["state"], payload: Data = row["payload"]
+                return decoded(SendOperation.self, payload, finished: finishedStates.contains(state))
+            }
             let protected = Set(drafts.flatMap { $0.attachments.map(\.id) } + operations.filter { $0.state != .acknowledged && $0.state != .cancelled }.flatMap { $0.attachments.map(\.id) })
             let terminal = Set(operations.filter { $0.state == .acknowledged || $0.state == .cancelled }.flatMap { $0.attachments.map(\.id) }).union(ids)
             return try Row.fetchAll(db, sql: "SELECT id, path FROM staging").compactMap { row in
                 let name: String = row["id"], path: String = row["path"]
-                guard let id = UUID(uuidString: name), terminal.contains(id), !protected.contains(id) else { return nil }
+                guard let id = UUID(uuidString: name), terminal.contains(id) || named(name, in: unreadableFinished),
+                      !protected.contains(id), !named(name, in: unreadable) else { return nil }
                 return (name, path)
             }
         }

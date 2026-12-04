@@ -39,6 +39,9 @@ import RavenProtocol
     private(set) var order: SearchOrder = .bestMatch
     private var expanded: Set<String> = []
     private(set) var items: [Item] = []
+    /// Self-checks count reloads so a notification observer can be proved to
+    /// have run; see SearchSelfChecks.
+    private(set) var reloadCount = 0
     /// The conversation open when the search began, offered in the In menu.
     private var origin: RavenChannel?
 
@@ -117,14 +120,20 @@ import RavenProtocol
         feed.onChange = { [weak self] in self?.reload() }
         attachments.onStatus = { [weak self] _ in self?.updateFooter() }
         let center = NotificationCenter.default
-        for name in [Notification.Name.sessionChanged, .sessionAvatarsChanged] {
+        for name in [Notification.Name.sessionChanged, .sessionAvatarsChanged, .sessionPresenceChanged] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 let source = note.object as? AccountSession
                 MainActor.assumeIsolated {
                     guard let self, source === self.owner?.session else { return }
-                    // Sessions change often; rebuild only when access did.
-                    // Hidden results narrow too, for Back to bring them up.
-                    if self.feed.restrict(), !self.isHidden { self.closeCompactPreview(); self.reload() }
+                    if name == .sessionChanged {
+                        // Sessions change often; rebuild only when access did.
+                        // Hidden results narrow too, for Back to bring them up.
+                        if self.feed.restrict(), !self.isHidden { self.closeCompactPreview(); self.reload() }
+                    } else {
+                        // A photo or presence changes how a row looks, not
+                        // what it may show, so the visible rows follow it.
+                        self.scheduleReload()
+                    }
                 }
             })
         }
@@ -399,6 +408,9 @@ import RavenProtocol
         feed = SearchFeed(session: session)
         feed.onChange = { [weak self] in self?.reload() }
         criteria = SearchCriteria(); tab = .messages; expanded = []; origin = nil; previewCache.removeAll(); previewRecency.removeAll()
+        // A row with the same key in the new account must look like a new
+        // selection, or its attachment download and compact preview survive.
+        selectionKey = nil
         items = []; table.reloadData()
     }
 
@@ -670,6 +682,7 @@ import RavenProtocol
     // MARK: Rows
 
     func reload() {
+        reloadCount += 1
         guard let owner, let session = owner.session else { items = []; table.reloadData(); return }
         let selectedKey = table.selectedRow >= 0 && items.indices.contains(table.selectedRow) ? items[table.selectedRow].key : nil
         let results = feed.results
@@ -687,6 +700,18 @@ import RavenProtocol
         updateEmptyState(session)
         updateFooter()
         reloadSide()
+    }
+
+    private var reloadPending = false
+    /// Coalesces a burst of presence or avatar arrivals into one reload.
+    func scheduleReload() {
+        guard !reloadPending else { return }
+        reloadPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.reloadPending = false
+            self.reload()
+        }
     }
 
     private static func item(_ row: SearchResultLayout.Row) -> Item {

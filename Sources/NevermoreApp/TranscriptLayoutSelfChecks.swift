@@ -84,6 +84,38 @@ import RavenProtocol
             let point = NSPoint(x: target.midX, y: target.midY)
             controller.updateHover(at: point)
             check("hover lookup finds the message under the pointer", controller.hoveredMessageID == entry.1.id)
+            // A reflow that does not scroll must keep the bar on its message.
+            // Pick a row clear of the readable band's edges so the bar's
+            // clamped top cannot hide the move.
+            let midRow = controller.messageRanges
+                .map { ($0, controller.highlightRect(for: $0.0)) }
+                .filter { $0.1.midY >= readable.minY + 24 && $0.1.midY < readable.maxY - 24 }
+                .min { abs($0.1.midY - readable.midY) < abs($1.1.midY - readable.midY) }
+            if controller.hoveredMessageID != entry.1.id {
+                // The hover-lookup failure is already reported above.
+            } else if let midRow {
+                let id = midRow.0.1.id
+                let midTarget = midRow.1
+                controller.updateHover(at: NSPoint(x: midTarget.midX, y: midTarget.midY))
+                let oldFrame = controller.hoverBar.frame
+                // A taller text-container inset reflows the text without a
+                // scroll, which is the case the bar must follow.
+                let inset = transcript.textContainerInset
+                transcript.textContainerInset = NSSize(width: inset.width, height: inset.height + 20)
+                transcript.layoutManager?.ensureLayout(for: transcript.textContainer!)
+                controller.contentController?.onLayout?()
+                let moved = controller.messageRanges.first { $0.1.id == id }.map { controller.highlightRect(for: $0.0) }
+                let barFrame = controller.hoverBar.frame
+                check("a reflow keeps the hover bar on its message",
+                      controller.hoveredMessageID == id && barFrame != oldFrame
+                        && moved.map { barFrame.intersects($0) } == true)
+                // Put the fixture back exactly as later checks expect.
+                transcript.textContainerInset = inset
+                transcript.layoutManager?.ensureLayout(for: transcript.textContainer!)
+                controller.contentController?.onLayout?()
+            } else {
+                check("layout fixture has a message clear of the band edges", false)
+            }
             controller.hideHoverBar()
         } else { check("layout fixture has a visible message to hover", false) }
         // The bottom-most row pins the search direction; an inverted
@@ -399,12 +431,123 @@ import RavenProtocol
             transcript.setSelectedRange(NSRange(location: 0, length: 0))
         } else { check("attachment copy fixture range exists", false) }
 
-        // Compact mode drops avatars and gives their column back to text.
+        // Compact mode drops avatars but keeps a narrow column for a
+        // continued message's time.
         defaults.set(true, forKey: "compactMessages")
         controller.render(); await controller.renderTask?.value
         let compactHeaders = controller.messageRanges.filter { has(.nevermoreAvatar, in: $0.0) }.count
         let compactTimes = controller.messageRanges.filter { has(.nevermoreGutterTime, in: $0.0) }.count
-        check("compact messages keep grouped headers without avatars or column times", compactHeaders == 0 && compactTimes == 0 && transcript.metrics.gutter == 0 && abs(transcript.textContainerOrigin.x - transcript.readingColumnInset) < 0.5 && firstLine("first").hasPrefix("Alice Example  ") && !firstLine("second").hasPrefix("Alice Example"))
+        check("compact messages drop avatars but keep a continued message's time in a narrow column",
+              compactHeaders == 0 && compactTimes > 0
+              && range("second").map { storage.attribute(.nevermoreGutterTime, at: $0.location, effectiveRange: nil) as? String == session.compactTime(rows[2].creation) } == true
+              && range("first").map { storage.attribute(.nevermoreGutterTime, at: $0.location, effectiveRange: nil) == nil } == true
+              && transcript.metrics.gutter > 0
+              && abs(transcript.textContainerOrigin.x - (transcript.readingColumnInset + transcript.metrics.gutter)) < 0.5
+              && offCenter(days[0]) < 1
+              && firstLine("first").hasPrefix("Alice Example  ") && !firstLine("second").hasPrefix("Alice Example"))
+        // The time shrinks to fit the narrow column instead of colliding
+        // with the text, down to the 8 pt floor. At a large reading size it
+        // must still be present and sit left of the text column.
+        let sizeBeforeLargeCompact = defaults.object(forKey: "fontSize")
+        defaults.set(24, forKey: "fontSize")
+        controller.render(); await controller.renderTask?.value
+        let largeTime = range("second").flatMap { transcript.gutterTime(at: $0.location) }
+        check("a large compact transcript still fits the continued time in its column",
+              largeTime != nil && largeTime.map { $0.frame.maxX <= transcript.textContainerOrigin.x + 0.5 } == true)
+        if let sizeBeforeLargeCompact { defaults.set(sizeBeforeLargeCompact, forKey: "fontSize") } else { defaults.removeObject(forKey: "fontSize") }
+        controller.render(); await controller.renderTask?.value
+
+        // A System event carries no message actions, as in Raven's web
+        // client: menu validation, the action methods and the hover bar
+        // agree with its context menu, which offers only copy commands.
+        func validates(_ action: Selector) -> Bool { controller.validateMenuItem(NSMenuItem(title: "", action: action, keyEquivalent: "")) }
+        let messageActions: [Selector] = [#selector(ConversationWindow.reply(_:)), #selector(ConversationWindow.openThread(_:)), #selector(ConversationWindow.openThreadWindow(_:)), #selector(ConversationWindow.react(_:)), #selector(ConversationWindow.saveForLater(_:)), #selector(ConversationWindow.pin(_:)), #selector(ConversationWindow.remind(_:)), #selector(ConversationWindow.forward(_:))]
+        let clip = controller.transcriptScroll.contentView
+        clip.scroll(to: NSPoint(x: 0, y: controller.minimumTranscriptOrigin)); controller.transcriptScroll.reflectScrolledClipView(clip)
+        controller.window?.contentView?.layoutSubtreeIfNeeded()
+        func hoverButtons(over id: String) -> (react: Bool, reply: Bool, thread: Bool)? {
+            guard let range = range(id) else { return nil }
+            let rect = controller.highlightRect(for: range)
+            controller.updateHover(at: NSPoint(x: rect.midX, y: rect.midY))
+            defer { controller.hideHoverBar() }
+            let bar = controller.hoverBar
+            guard controller.hoveredMessageID == id, !bar.isHidden else { return nil }
+            return (bar.reactButton?.isHidden == false, bar.replyButton?.isHidden == false, bar.threadButton?.isHidden == false)
+        }
+        if let event = range("event"), let first = range("first") {
+            transcript.setSelectedRange(NSRange(location: event.location, length: 0))
+            let offered = messageActions.filter(validates)
+            controller.reply(nil)
+            check("a System event enables no message command and keeps its copy commands",
+                  controller.selectedMessage?.id == "event" && offered.isEmpty && validates(#selector(ConversationWindow.copyMessageLink(_:)))
+                      && controller.replyTo == nil)
+            transcript.setSelectedRange(NSRange(location: first.location, length: 0))
+            check("a message enables the message commands", controller.selectedMessage?.id == "first" && messageActions.allSatisfy(validates))
+            transcript.setSelectedRange(NSRange(location: 0, length: 0))
+            let onEvent = hoverButtons(over: "event"), onMessage = hoverButtons(over: "first")
+            check("the hover bar offers no React, Reply or thread command on a System event", onEvent.map { !$0.react && !$0.reply && !$0.thread } == true)
+            check("the hover bar offers React, Reply and Reply in Thread on a message", onMessage.map { $0.react && $0.reply && $0.thread } == true)
+        } else { check("System event fixture rows exist", false) }
+
+        // An open edit owns the draft: Edit waits for it to end, and the
+        // edited message cannot be deleted under it.
+        try await session.store.cacheMessages([row("own", account.user, "2026-11-06 09:07:00.000000", "<p>Mine.</p>")])
+        controller.render(); await controller.renderTask?.value
+        if let own = controller.messageRanges.first(where: { $0.1.id == "own" }) {
+            transcript.setSelectedRange(NSRange(location: own.0.location, length: 0))
+            let before = validates(#selector(ConversationWindow.editMessage(_:))) && validates(#selector(ConversationWindow.deleteMessage(_:)))
+            controller.editing = own.1
+            let during = validates(#selector(ConversationWindow.editMessage(_:))) || validates(#selector(ConversationWindow.deleteMessage(_:))) || validates(#selector(ConversationWindow.reply(_:)))
+            controller.editing = nil
+            check("an open edit disables Edit, Delete and Reply for the edited message", before && !during)
+            // The hover bar agrees: Reply leaves a bar on screen when the
+            // edit opens, a bar placed meanwhile has none, and it comes back
+            // when the edit ends.
+            if let first = range("first") {
+                let rect = controller.highlightRect(for: first)
+                controller.updateHover(at: NSPoint(x: rect.midX, y: rect.midY))
+                func replyShown() -> Bool { controller.hoveredMessageID == "first" && !controller.hoverBar.isHidden && controller.hoverBar.replyButton?.isHidden == false }
+                let shownBefore = replyShown()
+                controller.editing = own.1
+                let hiddenOnScreen = controller.hoveredMessageID == "first" && !controller.hoverBar.isHidden && controller.hoverBar.replyButton?.isHidden == true
+                controller.hideHoverBar()
+                let placedDuring = hoverButtons(over: "first")
+                controller.updateHover(at: NSPoint(x: rect.midX, y: rect.midY))
+                controller.editing = nil
+                let shownAfter = replyShown()
+                controller.hideHoverBar()
+                check("the hover bar hides Reply while an edit is open and shows it again after",
+                      shownBefore && hiddenOnScreen && placedDuring.map { $0.react && !$0.reply } == true && shownAfter)
+            } else { check("hover fixture row exists during an edit", false) }
+        } else { check("own message fixture row exists", false) }
+
+        // A re-render that reflows rows without a scroll, such as an edit or
+        // a reaction on another message, must not leave the bar over the
+        // wrong row: it follows its message or hides. Only AppKit's own
+        // layout runs here, not a hand-called onLayout.
+        let wasFollowing = controller.isFollowing
+        for (grown, side) in [("second", "above"), ("answer", "below")] {
+            guard let original = rows.first(where: { $0.id == grown }),
+                  let hoveredRange = range("nextDay") else { check("reflow fixture rows exist", false); continue }
+            let target = controller.highlightRect(for: hoveredRange)
+            controller.isFollowing = false
+            controller.updateHover(at: NSPoint(x: target.midX, y: target.midY))
+            guard controller.hoveredMessageID == "nextDay", !controller.hoverBar.isHidden else { check("the hover bar shows over the row to reflow", false); continue }
+            var fields = original.raw.object
+            fields["text"] = .string("<p>" + String(repeating: "A much longer edit that wraps onto many more lines. ", count: 12) + "</p>")
+            try await session.store.cacheMessages([RavenMessage(raw: .object(fields))])
+            controller.render(); await controller.renderTask?.value
+            controller.window?.contentView?.layoutSubtreeIfNeeded()
+            try? await Task.sleep(for: .milliseconds(100))
+            let moved = range("nextDay").map { controller.highlightRect(for: $0) }
+            check("a re-render that grows a message \(side) the hovered one leaves no hover bar off its message",
+                  controller.hoverBar.isHidden
+                    || (controller.hoveredMessageID == "nextDay" && moved.map { controller.hoverBar.frame.intersects($0) } == true))
+            controller.hideHoverBar()
+            try await session.store.cacheMessages([original])
+            controller.render(); await controller.renderTask?.value
+        }
+        controller.isFollowing = wasFollowing
         return checks
     }
 }

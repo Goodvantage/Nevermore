@@ -208,7 +208,9 @@ import NevermoreCore
 
     func currentDocument() throws -> RichDocument {
         guard let owner else { throw RichTextError.unsafeEdit }
-        return try mode == .markdown ? RavenMarkdown.document(from: source) : NativeRichText.document(from: owner.composer.attributedString())
+        // A plain address written in source is linked on the way out, as
+        // Visual mode links one it was handed. The stored source stays raw.
+        return try mode == .markdown ? RavenMarkdown.linkedDocument(from: source) : NativeRichText.document(from: owner.composer.attributedString())
     }
 
     func sourceChanged() {

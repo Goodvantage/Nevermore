@@ -11,12 +11,12 @@ import NevermoreCore
     var didClose: (() -> Void)?
     private(set) var isClosed = false
     private(set) var operations: [SendOperation] = []
-    private let table = NSTableView()
+    let table = NSTableView()
     private let scroll = NSScrollView()
     private let emptyState = NSStackView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let copyButton = NSButton(title: "Copy Text", target: nil, action: nil)
-    private let cancelButton = NSButton(title: "Cancel Send…", target: nil, action: nil)
+    let cancelButton = NSButton(title: "Cancel Send…", target: nil, action: nil)
     private let retryButton = NSButton(title: "Retry", target: nil, action: nil)
     private var observer: NSObjectProtocol?
     private var generation = 0
@@ -146,8 +146,9 @@ import NevermoreCore
             guard let self else { return }
             do {
                 let loaded = try await self.session.store.operations()
+                let unreadable = try await self.session.store.unreadableOperationCount()
                 guard expected == self.generation, !self.isClosed else { return }
-                self.apply(loaded.sorted { $0.createdAt > $1.createdAt })
+                self.apply(loaded.sorted { $0.createdAt > $1.createdAt }, unreadable: unreadable)
             } catch {
                 guard expected == self.generation, !self.isClosed else { return }
                 self.statusLabel.stringValue = error.localizedDescription
@@ -155,7 +156,7 @@ import NevermoreCore
         }
     }
 
-    private func apply(_ loaded: [SendOperation]) {
+    private func apply(_ loaded: [SendOperation], unreadable: Int) {
         let selectedID = selectedOperation?.id
         operations = loaded
         table.reloadData()
@@ -166,7 +167,10 @@ import NevermoreCore
         scroll.isHidden = empty
         emptyState.isHidden = !empty
         if !isWorking {
-            statusLabel.stringValue = empty ? "" : operations.count == 1 ? "1 queued send" : "\(operations.count) queued sends"
+            let queued = empty ? nil : operations.count == 1 ? "1 queued send" : "\(operations.count) queued sends"
+            // Left out of the list, not lost: a newer version can still send them.
+            let kept = unreadable == 0 ? nil : unreadable == 1 ? "1 unsent message this version of Nevermore can’t read stays stored" : "\(unreadable) unsent messages this version of Nevermore can’t read stay stored"
+            statusLabel.stringValue = [queued, kept].compactMap { $0 }.joined(separator: " · ")
         }
         updateControls()
     }
@@ -189,9 +193,13 @@ import NevermoreCore
         let operation = selectedOperation
         let available = operation != nil && !isWorking && !session.stopped
         copyButton.isEnabled = available
-        // Share the core rule so the outbox and the transcript ink blot
-        // cannot disagree about which sends are still cancellable.
-        cancelButton.isEnabled = available && operation.map(InkRules.canTakeBack) == true
+        // Share the core rules so the outbox and the transcript ink blot
+        // cannot disagree about which sends are still cancellable. A send
+        // that was tried, parked for review or refused can no longer be
+        // taken back, but it can still be discarded instead of kept forever.
+        let discards = operation.map { !InkRules.canTakeBack($0) && InkRules.canDiscard($0) } == true
+        cancelButton.title = discards ? "Discard…" : "Cancel Send…"
+        cancelButton.isEnabled = available && operation.map { InkRules.canTakeBack($0) || InkRules.canDiscard($0) } == true
         retryButton.isEnabled = available && operation.map { Self.retryableStates.contains($0.state) } == true
     }
 
@@ -283,6 +291,7 @@ import NevermoreCore
 
     @objc func cancelSend(_ sender: Any?) {
         guard let selected = selectedOperation, cancelButton.isEnabled else { return }
+        guard InkRules.canTakeBack(selected) else { discard(selected); return }
         Task { [weak self] in
             guard let self else { return }
             let confirmed = await SheetPrompt.confirm("Cancel this unsent message?", message: "It is removed from the outbox and will not be sent. You can copy its text first.", confirm: "Cancel Send", destructive: true, on: self.window)
@@ -290,6 +299,27 @@ import NevermoreCore
             self.runAction("Cancelling…") { session in
                 guard try await session.store.takeBack(id: selected.id) != nil else {
                     throw AppError.message("This send has already left or changed. Review the outbox again before cancelling it.")
+                }
+                // Its staged files go now, not at the next delivery.
+                try? await session.store.pruneStaging()
+                session.notify()
+            }
+        }
+    }
+
+    /// Removes a send that was tried, parked for review or refused. Its
+    /// outcome may already be on the server, so the confirmation says so.
+    private func discard(_ selected: SendOperation) {
+        let message = selected.state == .rejected
+            ? "Raven refused it. Discarding removes it from the outbox; you can copy its text first."
+            : "Nevermore can’t tell whether Raven already received it. Discarding removes it from the outbox, and it won’t be sent again. You can copy its text first."
+        Task { [weak self] in
+            guard let self else { return }
+            let confirmed = await SheetPrompt.confirm("Discard this message?", message: message, confirm: "Discard", destructive: true, on: self.window)
+            guard confirmed, !self.isClosed else { return }
+            self.runAction("Discarding…") { session in
+                guard try await session.store.discard(id: selected.id) != nil else {
+                    throw AppError.message("This send has already left or changed. Review the outbox again before discarding it.")
                 }
                 session.notify()
             }

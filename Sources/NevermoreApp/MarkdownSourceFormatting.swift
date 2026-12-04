@@ -15,12 +15,12 @@ import NevermoreCore
         }
         var content = selected, prefix = "", suffix = ""
         switch command {
-        case .bold: prefix = "**"; suffix = "**"
-        case .italic: prefix = "*"; suffix = "*"
-        case .underline: prefix = "<u>"; suffix = "</u>"
-        case .strike: prefix = "~~"; suffix = "~~"
-        case .highlight: prefix = "<mark>"; suffix = "</mark>"
-        case .spoiler: prefix = "<span data-spoiler=\"true\">"; suffix = "</span>"
+        case .bold: prefix = "**"; suffix = "**"; content = RavenMarkdown.literalInlineText(selected, insideHTML: false)
+        case .italic: prefix = "*"; suffix = "*"; content = RavenMarkdown.literalInlineText(selected, insideHTML: false)
+        case .underline: prefix = "<u>"; suffix = "</u>"; content = RavenMarkdown.literalInlineText(selected, insideHTML: true)
+        case .strike: prefix = "~~"; suffix = "~~"; content = RavenMarkdown.literalInlineText(selected, insideHTML: false)
+        case .highlight: prefix = "<mark>"; suffix = "</mark>"; content = RavenMarkdown.literalInlineText(selected, insideHTML: true)
+        case .spoiler: prefix = "<span data-spoiler=\"true\">"; suffix = "</span>"; content = RavenMarkdown.literalInlineText(selected, insideHTML: true)
         case .inlineCode:
             if selected.contains("\n") || selected.contains("\r") {
                 prefix = "<code>"; suffix = "</code>"
@@ -37,7 +37,7 @@ import NevermoreCore
         case .numbers: prefix = "\n\n1. "
         case .quote: prefix = "\n\n> "
         case .rule: prefix = "\n\n---\n\n"
-        case .link: prefix = "["; suffix = "](https://example.com)"
+        case .link: prefix = "["; suffix = "](https://example.com)"; content = RavenMarkdown.literalInlineText(selected, insideHTML: false)
         case .clearFormatting: return
         case .table: prefix = "\n\n| Header | Header |\n| --- | --- |\n| Cell | Cell |\n\n"
         }

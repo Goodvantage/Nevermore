@@ -177,6 +177,18 @@ import RavenProtocol
         return line(attachment, attributes: attributes, newLine: newLine, afterText: afterText)
     }
 
+    /// The View Thread pill under a message that started a thread, where
+    /// Raven's web client shows a button: threads are otherwise invisible
+    /// in the transcript. Not part of the message, its line included, so
+    /// copies and printouts leave it out.
+    static func threadPill(link: URL, metrics: TranscriptMetrics, afterText: Bool) -> NSAttributedString {
+        let attachment = NSTextAttachment()
+        attachment.attachmentCell = ThreadPillCell(metrics: metrics)
+        let output = NSMutableAttributedString(attributedString: line(attachment, attributes: [.link: link, .toolTip: "Open this thread"], newLine: true, afterText: afterText))
+        output.addAttribute(.nevermoreReadingControl, value: true, range: NSRange(location: 0, length: output.length))
+        return output
+    }
+
     /// A link preview as a card under the message. It is not part of the
     /// message, so copies and printouts leave it out; the link it opens is
     /// in the message's text.
@@ -359,6 +371,37 @@ final class LinkPreviewCardCell: TranscriptCardCell {
 
 /// A file: its type icon, its name on one line, shortened in the middle so
 /// the extension stays, and its kind and size under it.
+/// A pill as wide as its words, drawn like the cards so it reads as one
+/// more thing a click opens, with the same hover edge.
+final class ThreadPillCell: TranscriptCardCell {
+    nonisolated let words: TextBlock
+    private let symbol: NSImage?
+    nonisolated let size: NSSize
+    private nonisolated static let horizontalPadding: CGFloat = 10, verticalPadding: CGFloat = 4, symbolGap: CGFloat = 5
+
+    init(metrics: TranscriptMetrics) {
+        words = TextBlock("View Thread", font: .systemFont(ofSize: metrics.detailSize, weight: .medium), color: .themeAccentText, maximumLines: 1, truncation: .byClipping)
+        symbol = TranscriptStyle.tintedSymbol("bubble.left.and.text.bubble.right", label: "Thread", pointSize: metrics.detailSize, color: .themeAccentText)
+        let symbolWidth = symbol.map { ceil($0.size.width) + Self.symbolGap } ?? 0
+        size = NSSize(width: Self.horizontalPadding * 2 + symbolWidth + ceil(words.text.size().width), height: ceil(words.lineHeight + Self.verticalPadding * 2))
+        super.init(maximumWidth: size.width, label: "View Thread")
+    }
+
+    nonisolated override func contentHeight(forWidth width: CGFloat) -> CGFloat { size.height }
+    // As wide as the words, not as a card.
+    override func cellFrame(for textContainer: NSTextContainer, proposedLineFragment lineFrag: NSRect, glyphPosition position: NSPoint, characterIndex charIndex: Int) -> NSRect { NSRect(origin: .zero, size: size) }
+    override func cellSize() -> NSSize { size }
+
+    override func drawContent(in rect: NSRect) {
+        var x = rect.minX + Self.horizontalPadding
+        if let symbol {
+            symbol.draw(in: NSRect(x: x, y: rect.midY - symbol.size.height / 2, width: symbol.size.width, height: symbol.size.height), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            x += ceil(symbol.size.width) + Self.symbolGap
+        }
+        words.draw(at: NSPoint(x: x, y: rect.midY - words.lineHeight / 2), width: max(1, rect.maxX - x))
+    }
+}
+
 final class FileCardCell: TranscriptCardCell {
     private let icon: NSImage
     nonisolated let nameText: TextBlock, detailText: TextBlock

@@ -106,6 +106,58 @@ import RavenProtocol
         ]
     }
 
+    /// A failed `get_unread_threads` must leave the last known thread counts
+    /// in place. The loopback fixture has no server, so every Home module
+    /// fails; the reminders part turning `.failed` is the signal that the
+    /// refresh published its results.
+    @MainActor private static func threadBadges() async throws -> (String, Bool) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("NevermoreHomeThreads-\(UUID())")
+        let account = Account(origin: URL(string: "http://127.0.0.1:12345")!,
+                               user: "performance-fixture@example.invalid",
+                               siteName: "Fixture", clientID: "performance-loopback")
+        let session = try AccountSession(account: account, directory: root, authentication: .loopbackFixture)
+        defer { session.stop(); try? FileManager.default.removeItem(at: root) }
+        await session.client.invalidate()
+        session.home.seedUnreadThreadsForSelfCheck(["thread-a": 2, "thread-b": 1])
+        session.home.refresh(force: true)
+        for _ in 0..<500 {
+            if case .failed = session.home.snapshot.reminders { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return ("a failed unread-thread read keeps the last known thread badges",
+                session.home.snapshot.unreadThreads == ["thread-a": 2, "thread-b": 1])
+    }
+
+    /// A cached-latest lookup that found nothing must run again once the
+    /// conversation has a cached message. The demo session's store is the
+    /// fixture: the first call is empty, then a message is cached and the
+    /// second call must fill the preview.
+    @MainActor private static func cachedLatestRetry(_ session: AccountSession) async -> (String, Bool) {
+        let channel = RavenChannel(raw: .object([
+            "name": .string("latest-retry"), "channel_name": .string("latest-retry"),
+            "last_message_timestamp": .string("2026-11-15 10:00:00"),
+        ]))
+        let digest = HomeUnreadDigest.make(channels: [channel], unread: .array([
+            .object(["name": .string("latest-retry"), "unread_count": .number(2)]),
+        ]), mentioned: [])
+        guard let entry = digest.entries.first else {
+            return ("an empty cached-latest lookup is retried once the conversation has a message", false)
+        }
+        for _ in 0..<200 where session.home.isLookingUpCachedLatest { try? await Task.sleep(for: .milliseconds(10)) }
+        session.home.loadCachedLatest(for: [entry])
+        for _ in 0..<200 where session.home.isLookingUpCachedLatest { try? await Task.sleep(for: .milliseconds(10)) }
+        let firstEmpty = session.home.snapshot.cachedLatest["latest-retry"] == nil
+        try? await session.store.cacheMessages([RavenMessage(raw: .object([
+            "name": .string("latest-retry-1"), "channel_id": .string("latest-retry"),
+            "owner": .string("peer"), "creation": .string("2026-11-15 10:00:00.000000"),
+            "text": .string("<p>Now cached</p>"), "message_type": .string("Text"),
+        ]))])
+        session.home.loadCachedLatest(for: [entry])
+        for _ in 0..<200 where session.home.isLookingUpCachedLatest { try? await Task.sleep(for: .milliseconds(10)) }
+        return ("an empty cached-latest lookup is retried once the conversation has a message",
+                firstEmpty && session.home.snapshot.cachedLatest["latest-retry"]?.text == "Now cached")
+    }
+
     static func run(app: AppDelegate) async throws -> [(String, Bool)] {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("NevermoreHomeCheck-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -226,6 +278,8 @@ import RavenProtocol
         results.append(("a failed reminder read cannot produce an empty Later message", HomeView.emptyLaterNote(later) == nil))
 
         results += try await markAllRead(app: app)
+        results.append(try await threadBadges())
+        results.append(await cachedLatestRetry(session))
 
         // Later's draft destinations: one opens directly, several offer a
         // native chooser, and a choice rechecks the session, Home and access.
@@ -430,6 +484,22 @@ import RavenProtocol
         session.home.refreshLocal()
         let draftRestored = try await waitForLater { rows(.later).contains { $0.contains("1 draft") && $0.contains("quiet") } }
         results.append(("a new draft appears after a failed local read recovers", draftRestored))
+
+        // A draft saved while Home is shown reaches the Later card through
+        // the .draftChanged observer, not only the next freshness refresh.
+        controller.showHome()
+        for _ in 0..<100 where controller.home.isHidden { try? await Task.sleep(for: .milliseconds(10)) }
+        try await session.save(Draft(channelID: "dm-peer", html: "<p>Observer draft</p>"))
+        for _ in 0..<250 where !session.home.snapshot.drafts.contains(where: { $0.channelID == "dm-peer" }) { try? await Task.sleep(for: .milliseconds(20)) }
+        let expectedDrafts = "\(session.home.snapshot.drafts.count) draft\(session.home.snapshot.drafts.count == 1 ? "" : "s")"
+        var laterAfterSave = ""
+        for _ in 0..<250 {
+            laterAfterSave = draftRow(in: controller)?.accessibilityLabel() ?? ""
+            if laterAfterSave.contains(expectedDrafts) { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        results.append(("a draft saved while Home is shown reaches the Later card",
+                        session.home.snapshot.drafts.contains { $0.channelID == "dm-peer" } && laterAfterSave.contains(expectedDrafts)))
 
 
         // Into a conversation and back.

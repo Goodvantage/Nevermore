@@ -71,6 +71,33 @@ import RavenProtocol
             owner.executeCode(CodeCommand(reference: reference, action: .copy), pasteboard: pasteboard)
             results.append(("stale code links cannot copy an earlier message version", pasteboard.string(forType: .string) == "unchanged sentinel"))
         } else { results.append(("native code reader opens", false)) }
+        // A transient read failure must not close the reader; the next
+        // session change revalidates it.
+        try await session.store.cacheMessages([message])
+        do {
+            var readable = false
+            let transient = CodeReaderWindow(session: session, reference: CodeReference(messageID: message.id, channelID: channel.id, block: block))
+            defer { transient.close() }
+            transient.readMessage = { id, channel in
+                guard readable else { throw RavenError.transport }
+                return try await session.cachedMessage(id: id, channelID: channel)
+            }
+            transient.validate(); await transient.waitUntilValidated()
+            results.append(("a transient code read keeps the reader open and says why", transient.reference != nil && transient.text.string == code && transient.status.stringValue.hasPrefix(ReaderStatus.unverifiablePrefix)))
+            readable = true
+            session.notify()
+            var revalidated = false
+            for _ in 0..<200 {
+                try? await Task.sleep(for: .milliseconds(10))
+                if transient.status.stringValue.hasPrefix(ReaderStatus.verifiedPrefix) { revalidated = true; break }
+            }
+            await transient.waitUntilValidated()
+            results.append(("the reader revalidates on the next session change", revalidated && transient.reference != nil))
+            session.revokedChannels.insert(channel.id)
+            transient.validate(); await transient.waitUntilValidated()
+            results.append(("losing access closes the reader", transient.reference == nil))
+            session.revokedChannels.remove(channel.id)
+        }
         // The in-memory history window can hold more messages than the disk cache.
         let historyChannel = "code-reader-history"
         var oldFields = message.raw.object; oldFields["channel_id"] = .string(historyChannel)

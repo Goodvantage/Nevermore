@@ -138,6 +138,10 @@ import Testing
     #expect(RavenError.http(417, "ValidationError").isPermanent)
     #expect(!RavenError.http(500, nil).isPermanent)
     #expect(!RavenError.http(429, nil).isPermanent)
+    // 409 is a conflict, not throttling: it is retryable and says so.
+    #expect(!RavenError.http(409, nil).isPermanent)
+    #expect(try #require(RavenError.http(409, nil).errorDescription).contains("conflict"))
+    #expect(try #require(RavenError.http(429, nil).errorDescription).contains("busy"))
     #expect(RavenError.unauthorized.isPermissionDenied)
     #expect(RavenError.unauthorized.isPermanent)
     #expect(!RavenError.transport.isPermanent)

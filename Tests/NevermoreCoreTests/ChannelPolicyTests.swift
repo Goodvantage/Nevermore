@@ -26,6 +26,39 @@ import RavenProtocol
         #expect(!ChannelPolicy.canJoin(channel(["is_archived": .bool(true)])))
     }
 
+    @Test func threadPermissionFollowsParentAccessNotItsOwnOlderDenial() {
+        let thread: Set<String> = ["thread"]
+        #expect(ChannelPolicy.permittedThreads(in: thread, revokedRoots: [], threadParents: ["thread": "c"]) == thread)
+        #expect(ChannelPolicy.permittedThreads(in: thread, revokedRoots: ["c"], threadParents: ["thread": "c"]) == [])
+        let nested: Set<String> = ["nested"]
+        #expect(ChannelPolicy.permittedThreads(in: nested, revokedRoots: [], threadParents: ["nested": "thread", "thread": "c"]) == nested)
+        #expect(ChannelPolicy.permittedThreads(in: nested, revokedRoots: ["c"], threadParents: ["nested": "thread", "thread": "c"]) == [])
+        // A cyclic or over-deep ancestry cannot authorize a room.
+        #expect(ChannelPolicy.permittedThreads(in: ["a"], revokedRoots: [], threadParents: ["a": "b", "b": "a"]) == [])
+        // The documented depth boundary: eight rooms resolve, nine fail closed.
+        let eightRooms = Dictionary(uniqueKeysWithValues: (0..<7).map { ("n\($0)", "n\($0 + 1)") })
+        let nineRooms = Dictionary(uniqueKeysWithValues: (0..<8).map { ("n\($0)", "n\($0 + 1)") })
+        #expect(ChannelPolicy.permittedThreads(in: ["n0"], revokedRoots: [], threadParents: eightRooms) == ["n0"])
+        #expect(ChannelPolicy.permittedThreads(in: ["n0"], revokedRoots: [], threadParents: nineRooms) == [])
+        // A candidate the caller reports as directly revoked never permits.
+        #expect(ChannelPolicy.permittedThreads(in: ["thread"], revokedRoots: ["thread"], threadParents: ["thread": "c"]) == [])
+        // Intentional: a recorded thread is never its own root, so a nested
+        // child follows the top-most access decision rather than an
+        // intermediate room's own cached denial.
+        #expect(ChannelPolicy.permittedThreads(in: ["nested"], revokedRoots: ["thread"], threadParents: ["nested": "thread", "thread": "c"]) == ["nested"])
+    }
+
+    @Test func onlyThreadRoomsReviveAfterARefresh() {
+        let parents = ["thread": "c", "child": "x"]
+        // A thread denied once comes back while its parent is allowed.
+        #expect(ChannelPolicy.revivedThreads(shown: ["thread"], newlyRevoked: [], revoked: ["thread"], threadParents: parents) == ["thread"])
+        // It stays revoked when the same refresh revoked it again.
+        #expect(ChannelPolicy.revivedThreads(shown: ["thread"], newlyRevoked: ["thread"], revoked: ["thread"], threadParents: parents) == [])
+        // A channel that left the list while a window still shows it is not
+        // a thread: it stays revoked, and so does its thread.
+        #expect(ChannelPolicy.revivedThreads(shown: ["x", "child"], newlyRevoked: [], revoked: ["x", "child"], threadParents: parents) == [])
+    }
+
     @Test func archivedParentsAlsoProtectThreadSends() {
         let parent = channel(["is_archived": .bool(true)])
         let thread = RavenChannel(raw: .object(["name": .string("t"), "parent_channel_id": .string("c")]))

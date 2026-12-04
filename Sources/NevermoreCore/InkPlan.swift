@@ -87,6 +87,14 @@ public enum InkRules {
         operation.attempts == 0 && (operation.state == .queued || operation.state == .retryable)
     }
 
+    /// Whether the send can leave the outbox unsent: anything not acknowledged
+    /// or cancelled that the flush is not handling right now. Unlike take-back
+    /// it covers sends that were tried, parked for review or refused, whose
+    /// outcome may already be on the server; the reader confirms that first.
+    public static func canDiscard(_ operation: SendOperation) -> Bool {
+        [.queued, .retryable, .needsReview, .rejected].contains(operation.state)
+    }
+
     /// A reply target, staged file or unreadable draft is work too, even
     /// when the composer has no visible characters.
     public static func canRestoreDraft(_ draft: Draft?) -> Bool {

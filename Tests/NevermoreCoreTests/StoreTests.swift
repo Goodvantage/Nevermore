@@ -316,6 +316,164 @@ final class StoreTests: XCTestCase {
 
     // MARK: Acknowledgement atomicity
 
+    func testUnreadableOperationHidesOnlyItselfAndPruningContinues() async throws {
+        // A newer build's state after a downgrade, or corruption, can leave a
+        // send this version cannot decode. It must not stop every other send
+        // or keep staging cleanup from reclaiming files.
+        let dir = track(makeStoreDirectory())
+        let store = try AccountStore(directory: dir)
+        try await store.saveDraft(Draft(channelID: "c", html: "<p>healthy</p>"))
+        let healthy = try await store.acceptDraft(channelID: "c")
+        try await store.saveDraft(Draft(channelID: "c", html: "<p>unreadable</p>"))
+        let unreadable = try await store.acceptDraft(channelID: "c")
+        let staged = try await store.stage(file: try makeSourceFile(contents: "sent"))
+        try await store.saveDraft(Draft(channelID: "c", html: "<p>sent</p>", attachments: [staged]))
+        let sent = try await store.acceptDraft(channelID: "c")
+        let db = try openDB(dir)
+        try await db.write { try $0.execute(sql: "UPDATE operations SET payload = ? WHERE id = ?", arguments: [Data("not json".utf8), unreadable.id.uuidString]) }
+
+        await XCTAssertEqualA(Set(try await store.operations().map(\.id)), [healthy.id, sent.id])
+        await XCTAssertEqualA(try await store.operations(channelID: "c").count, 2)
+        await XCTAssertEqualA(try await store.unreadableOperationCount(), 1)
+        // Acknowledging a send still reclaims its staged copy.
+        try await store.acknowledge(id: sent.id, messages: [makeMessage(id: "m1", channel: "c", creation: creation(1), text: "<p>sent</p>", owner: "me@example.com", batch: sent.id.uuidString)])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.localPath))
+        // The unreadable row stays stored as it was, for a build that reads it.
+        let state = try await fetchStrings(db, "SELECT state FROM operations WHERE id = '\(unreadable.id)'")
+        XCTAssertEqual(state, ["queued"])
+        await XCTAssertEqualA(try await store.unreadableOperationCount(), 1)
+    }
+
+    func testStagingNamedByAnUnreadableSendIsKept() async throws {
+        let dir = track(makeStoreDirectory())
+        let store = try AccountStore(directory: dir)
+        let staged = try await store.stage(file: try makeSourceFile(contents: "kept"))
+        try await store.saveDraft(Draft(channelID: "c", html: "<p>with a file</p>", attachments: [staged]))
+        let op = try await store.acceptDraft(channelID: "c")
+        // The payload stops decoding but still names the staged file.
+        let db = try openDB(dir)
+        try await db.write { db in
+            let payload = try Data.fetchOne(db, sql: "SELECT payload FROM operations WHERE id = ?", arguments: [op.id.uuidString]) ?? Data()
+            try db.execute(sql: "UPDATE operations SET payload = ? WHERE id = ?", arguments: [Data("{".utf8) + payload, op.id.uuidString])
+        }
+        await XCTAssertEqualA(try await store.unreadableOperationCount(), 1)
+        // Even an explicit discard keeps a file an unreadable send may still upload.
+        try await store.pruneStaging(discarding: [staged.id])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.localPath))
+        // A file no row names is still reclaimed.
+        let loose = try await store.stage(file: try makeSourceFile(contents: "loose"))
+        try await store.pruneStaging(discarding: [loose.id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: loose.localPath))
+    }
+
+    func testStagingNamedOnlyByUnreadableFinishedSendsIsReclaimed() async throws {
+        // A finished send never uploads again, so its unreadable row must not
+        // keep the staged copy for good. An unfinished row or a draft that
+        // names the same file still keeps it.
+        let dir = track(makeStoreDirectory())
+        let store = try AccountStore(directory: dir)
+        let db = try openDB(dir)
+        func unreadableSend(_ file: StagedAttachment, state: SendState) async throws {
+            try await store.saveDraft(Draft(channelID: "c", html: "<p>with a file</p>", attachments: [file]))
+            let op = try await store.acceptDraft(channelID: "c")
+            try await db.write { db in
+                let payload = try Data.fetchOne(db, sql: "SELECT payload FROM operations WHERE id = ?", arguments: [op.id.uuidString]) ?? Data()
+                try db.execute(sql: "UPDATE operations SET payload = ?, state = ? WHERE id = ?", arguments: [Data("{".utf8) + payload, state.rawValue, op.id.uuidString])
+            }
+        }
+        let acknowledged = try await store.stage(file: try makeSourceFile(contents: "acknowledged"))
+        try await unreadableSend(acknowledged, state: .acknowledged)
+        let cancelled = try await store.stage(file: try makeSourceFile(contents: "cancelled"))
+        try await unreadableSend(cancelled, state: .cancelled)
+        let shared = try await store.stage(file: try makeSourceFile(contents: "shared"))
+        try await unreadableSend(shared, state: .acknowledged)
+        try await unreadableSend(shared, state: .retryable)
+        let drafted = try await store.stage(file: try makeSourceFile(contents: "drafted"))
+        try await unreadableSend(drafted, state: .cancelled)
+        try await store.saveDraft(Draft(channelID: "d", html: "<p>still drafting</p>", attachments: [drafted]))
+
+        try await store.pruneStaging()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: acknowledged.localPath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.localPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shared.localPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: drafted.localPath))
+        // The unreadable rows themselves stay stored, for a build that reads them.
+        await XCTAssertEqualA(try await fetchInt64(db, "SELECT COUNT(*) FROM operations"), 5)
+    }
+
+    func testTriedAndRefusedSendsCanBeDiscardedAndFreeTheirFiles() async throws {
+        // Cancel Send covers only untried sends. A refused one, or one parked
+        // for review, used to stay in the outbox and keep its staged copy,
+        // and with it a share of the staging budget, for good.
+        let dir = track(makeStoreDirectory())
+        let store = try AccountStore(directory: dir)
+        // Refused after an attempt, waiting to retry after one, and parked
+        // for review: none can be taken back, each can be discarded, and
+        // its staged file goes with it.
+        for (state, attempted) in [(SendState.rejected, true), (.retryable, true), (.needsReview, false)] {
+            let staged = try await store.stage(file: try makeSourceFile(contents: "\(state) upload"))
+            try await store.saveDraft(Draft(channelID: "c", html: "<p>\(state)</p>", attachments: [staged]))
+            var operation = try await store.acceptDraft(channelID: "c")
+            if attempted {
+                let claimed = try await store.beginAttempt(id: operation.id)
+                operation = try XCTUnwrap(claimed)
+            }
+            operation.state = state
+            try await store.updateOperation(operation)
+            let notTakenBack = try await store.takeBack(id: operation.id)
+            XCTAssertNil(notTakenBack, "\(state)")
+            let discarded = try await store.discard(id: operation.id)
+            XCTAssertEqual(discarded?.state, .cancelled, "\(state)")
+            await XCTAssertTrueA(try await store.operations().isEmpty)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staged.localPath), "\(state)")
+        }
+
+        try await store.saveDraft(Draft(channelID: "c", html: "<p>leaving</p>"))
+        let leaving = try await store.acceptDraft(channelID: "c")
+        _ = try await store.beginAttempt(id: leaving.id)
+        // A send in flight cannot be discarded under the flush.
+        let inFlight = try await store.discard(id: leaving.id)
+        XCTAssertNil(inFlight)
+        await XCTAssertEqualA(try await store.operations().map(\.state), [.uploading])
+    }
+
+    func testDiscardRacingAFlushClaimHasOneWinner() async throws {
+        // The flush claims a send while the reader discards it. Exactly one
+        // may win: a send the flush is uploading must not end up cancelled
+        // with its staged file gone. Repeated, since which call reaches the
+        // store first is up to the scheduler; each call goes first in half
+        // the rounds.
+        let dir = track(makeStoreDirectory())
+        let store = try AccountStore(directory: dir)
+        func race(_ id: UUID, discardFirst: Bool) async throws -> (claimed: SendOperation?, discarded: SendOperation?) {
+            if discardFirst {
+                async let removal = store.discard(id: id)
+                async let claim = store.beginAttempt(id: id)
+                return try await (claim, removal)
+            }
+            async let claim = store.beginAttempt(id: id)
+            async let removal = store.discard(id: id)
+            return try await (claim, removal)
+        }
+        for round in 0..<40 {
+            let staged = try await store.stage(file: try makeSourceFile(contents: "race \(round)"))
+            try await store.saveDraft(Draft(channelID: "c", html: "<p>race \(round)</p>", attachments: [staged]))
+            let operation = try await store.acceptDraft(channelID: "c")
+            let (claimed, discarded) = try await race(operation.id, discardFirst: round.isMultiple(of: 2))
+
+            XCTAssertNotEqual(claimed == nil, discarded == nil, "round \(round)")
+            let remaining = try await store.operations().filter { $0.id == operation.id }.map(\.state)
+            if claimed != nil {
+                XCTAssertEqual(remaining, [.uploading], "round \(round)")
+                XCTAssertTrue(FileManager.default.fileExists(atPath: staged.localPath), "round \(round)")
+                try await store.acknowledge(id: operation.id, messages: [makeMessage(id: "race-\(round)", channel: "c", creation: creation(round), text: "<p>race \(round)</p>", owner: "me@example.com", batch: operation.id.uuidString)])
+            } else {
+                XCTAssertEqual(remaining, [], "round \(round)")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: staged.localPath), "round \(round)")
+            }
+        }
+    }
+
     func testAcknowledgeIsAtomicAndRetainsTerminalRow() async throws {
         let dir = track(makeStoreDirectory())
         let store = try AccountStore(directory: dir)
@@ -421,7 +579,7 @@ final class StoreTests: XCTestCase {
 
         let reopened = try reopen(directory: dir)
         try await reopened.recoverInterruptedOperations()
-        // Assert through SQL: operations() rightly refuses the corrupt row.
+        // Assert through SQL: operations() leaves the corrupt row out.
         let goodState = try await fetchStrings(db, "SELECT state FROM operations WHERE id = '\(goodOp.id)'")
         XCTAssertEqual(goodState, ["retryable"])
         // The undecodable row is left exactly as it was, not dropped or rewritten.
@@ -451,7 +609,7 @@ final class StoreTests: XCTestCase {
 
         // The migration must complete despite the corrupt row.
         _ = try reopen(directory: directory)
-        // Assert through SQL: operations() rightly refuses the corrupt row.
+        // Assert through SQL: operations() leaves the corrupt row out.
         let gifState = try await fetchStrings(db, "SELECT state FROM operations WHERE id = '\(gif.id)'")
         XCTAssertEqual(gifState, ["needsReview"])
         // The undecodable row is left untouched (still queued, not needsReview).

@@ -2,6 +2,12 @@ import AppKit
 import NevermoreCore
 import RavenProtocol
 
+/// The reader's two status prefixes, shared with its self-checks.
+enum ReaderStatus {
+    static let verifiedPrefix = "Read only"
+    static let unverifiablePrefix = "Could not re-verify"
+}
+
 /// An auxiliary reading window. The transcript retains native cross-message selection.
 @MainActor final class CodeReaderWindow: NSWindowController, NSWindowDelegate {
     let session: AccountSession
@@ -14,6 +20,8 @@ import RavenProtocol
     private var observer: NSObjectProtocol?
     private var validation: Task<Void, Never>?
     private var closed = false
+    /// Stands in for the session's cached-message read in self-checks.
+    var readMessage: (@MainActor (String, String) async throws -> RavenMessage?)?
     init(session: AccountSession, reference: CodeReference) {
         self.session = session; self.reference = reference
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 520), styleMask: [.titled,.closable,.resizable,.miniaturizable], backing: .buffered, defer: false)
@@ -27,7 +35,7 @@ import RavenProtocol
         wrapping.target = self; wrapping.action = #selector(changeWrapping)
         let copy = NSButton(title: "Copy Code", target: self, action: #selector(copyCode)); copy.setAccessibilityLabel("Copy entire code block")
         let buttons = NSStackView(views: [wrapping, NSView(), copy]); buttons.orientation = .horizontal; buttons.spacing = 10
-        status.stringValue = "Read only · \(reference.block.lineCount) lines"; status.textColor = .secondaryLabelColor; status.font = .systemFont(ofSize: 11)
+        status.stringValue = "\(ReaderStatus.verifiedPrefix) · \(reference.block.lineCount) lines"; status.textColor = .secondaryLabelColor; status.font = .systemFont(ofSize: 11)
         let stack = NSStackView(views: [buttons, scroll, status]); stack.orientation = .vertical; stack.spacing = 10; stack.translatesAutoresizingMaskIntoConstraints = false
         if let view = window.contentView { view.addSubview(stack); NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12), stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12), stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 12), stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12), buttons.widthAnchor.constraint(equalTo: stack.widthAnchor), scroll.widthAnchor.constraint(equalTo: stack.widthAnchor)]) }
         window.initialFirstResponder = text; changeWrapping()
@@ -49,11 +57,24 @@ import RavenProtocol
         validation = Task { [weak self] in
             guard let self else { return }
             do {
-                let message = try await session.cachedMessage(id: reference.messageID, channelID: reference.channelID)
+                let session = self.session
+                let read = readMessage ?? { id, channel in try await session.cachedMessage(id: id, channelID: channel) }
+                let message = try await read(reference.messageID, reference.channelID)
                 guard !Task.isCancelled, !closed else { return }
                 guard isAuthorized, let message, let document = try? RichTextCodec.parse(message.html),
                       CodeBlocks.extract(from: document).contains(where: { $0.id == reference.block.id }) else { close(); return }
-            } catch { if !Task.isCancelled { close() } }
+                status.stringValue = "\(ReaderStatus.verifiedPrefix) · \(reference.block.lineCount) lines"
+            } catch {
+                guard !Task.isCancelled, !closed else { return }
+                // Losing access is not transient: code the session can no
+                // longer read must not stay on screen after a logout or an
+                // account switch.
+                guard isAuthorized else { close(); return }
+                // A transient read failure must not discard the reader's
+                // place. Keep the loaded block, say why it could not be
+                // verified, and revalidate on the next session change.
+                status.stringValue = "\(ReaderStatus.unverifiablePrefix) · \(error.localizedDescription)"
+            }
         }
     }
     func waitUntilValidated() async { await validation?.value }

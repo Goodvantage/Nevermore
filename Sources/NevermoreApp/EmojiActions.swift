@@ -55,7 +55,7 @@ import RavenProtocol
         guard let session, let range = messageRanges.first(where: { $0.1.id == message.id })?.0 else { return }
         // A message with a toggle in flight, an open picker or sheet, and a
         // read-only conversation cannot take a reaction now.
-        guard reactionSends[message.id] == nil, emojiSelectionTask == nil, window?.attachedSheet == nil, canReact(in: message.channelID, session: session) else { NSSound.beep(); return }
+        guard reactionSends[message.id] == nil, emojiSelectionTask == nil, window?.attachedSheet == nil, offersMessageAction(#selector(react(_:)), for: message), canReact(in: message.channelID, session: session) else { NSSound.beep(); return }
         quickReactions.close()
         if !placeHoverBar(over: range) {
             // A keyboard-chosen message can be scrolled away; bring its top

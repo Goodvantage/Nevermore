@@ -120,10 +120,15 @@ extension Notification.Name {
             self.snapshot.reminders = results.0
             self.snapshot.saved = results.1.map { $0.array.isEmpty ? $0["messages"].array : $0.array }
             self.snapshot.threads = results.2
-            self.snapshot.unreadThreads = Dictionary((results.3.value ?? []).compactMap { row -> (String, Int)? in
-                guard let id = row["name"].string, case .number(let count) = row["unread_count"], count.isFinite, count >= 1 else { return nil }
-                return (id, Int(min(count, 9999)))
-            }, uniquingKeysWith: max)
+            // A failed unread-thread read keeps the last known counts. An
+            // empty map would hide every thread badge until the next success,
+            // making a transient outage look like every thread was read.
+            if let rows = results.3.value {
+                self.snapshot.unreadThreads = Dictionary(rows.compactMap { row -> (String, Int)? in
+                    guard let id = row["name"].string, case .number(let count) = row["unread_count"], count.isFinite, count >= 1 else { return nil }
+                    return (id, Int(min(count, 9999)))
+                }, uniquingKeysWith: max)
+            }
             self.snapshot.files = results.4
             switch results.5 {
             case .loaded(let rows):
@@ -201,6 +206,12 @@ extension Notification.Name {
 
     private var latestTask: Task<Void, Never>?
     private var latestKeys: [String: String] = [:]
+    /// Self-checks wait for a cached-latest lookup to finish.
+    var isLookingUpCachedLatest: Bool { latestTask != nil }
+
+    /// Self-checks seed the thread counts to prove a failed refresh keeps
+    /// them. Production never calls this.
+    func seedUnreadThreadsForSelfCheck(_ values: [String: Int]) { snapshot.unreadThreads = values }
 
     /// Looks up the newest cached message for unread conversations without
     /// server details (older servers, the demo). Each conversation is read
@@ -220,7 +231,10 @@ extension Notification.Name {
             }
             guard let self, !Task.isCancelled else { return }
             self.latestTask = nil
-            for (id, key) in stale { self.latestKeys[id] = key }
+            // Remember only the conversations that actually produced a
+            // message. Recording an empty result would stop the next attempt
+            // from filling the preview in once the conversation is cached.
+            for (id, key) in stale where found[id] != nil { self.latestKeys[id] = key }
             self.snapshot.cachedLatest.merge(found) { _, new in new }
             if !found.isEmpty { self.changed() }
         }

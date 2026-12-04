@@ -14,6 +14,17 @@ extension AppDelegate {
         controller.showWindow(nil); controller.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true); controller.chooseConversation(sender)
     }
+    /// The application menu's account commands act on the active conversation
+    /// window's account even when Settings, a collection window or a sheet is
+    /// key. Without a conversation window there is nothing to act on.
+    @objc func showActiveAccountPreferences(_ sender: Any?) {
+        guard let session = activeConversationWindow?.session else { NSSound.beep(); return }
+        showAccountPreferences(session)
+    }
+    @objc func setActiveCustomStatus(_ sender: Any?) {
+        guard let window = activeConversationWindow else { NSSound.beep(); return }
+        window.setCustomStatus(sender)
+    }
     // Responder-chain fallbacks: with Settings, a collection or another
     // auxiliary window in front, Go commands act on the most recent
     // conversation window, as Mail's mailbox shortcuts do.
@@ -76,6 +87,9 @@ extension AppDelegate {
         let forwarded: [Selector] = [#selector(goHome(_:)), #selector(inbox), #selector(threads), #selector(outbox), #selector(showSavedMessages(_:)), #selector(showReminders(_:)), #selector(showScheduledMessages(_:)), #selector(chooseConversation(_:)), #selector(newConversationTab(_:))]
         if item.action == #selector(markAllNotificationsRead(_:)) {
             return notificationReadSession != nil
+        }
+        if [ #selector(showActiveAccountPreferences(_:)), #selector(setActiveCustomStatus(_:)) ].contains(item.action) {
+            return activeConversationWindow != nil
         }
         if let action = item.action, forwarded.contains(action) { return activeConversationWindow != nil }
         if item.action == #selector(showThemeEditor(_:)) { return !ThemeManager.shared.current.isClassic }

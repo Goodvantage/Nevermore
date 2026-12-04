@@ -13,6 +13,7 @@ import AppKit
         // controller's content inside its arranged pane, so measure the pane.
         func dividerPosition() -> CGFloat { split.arrangedSubviews.first?.frame.maxX ?? .nan }
         var results = [("a fresh conversation window places its sidebar divider at 300 points", abs(dividerPosition() - 300) <= 1)]
+        results.append(("the toolbar's soft edge stays hidden while no conversation shows", fresh.transcriptEdge.isHidden))
         print("MEASURE sidebar divider: \(dividerPosition()) pt; pane: \(String(describing: split.arrangedSubviews.first?.frame)); content: \(sidebar.frame)")
         fresh.splitController.splitView.setPosition(340, ofDividerAt: 0)
         fresh.window?.contentView?.layoutSubtreeIfNeeded()

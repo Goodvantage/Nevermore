@@ -225,7 +225,10 @@ import NevermoreCore
                 for message in rows {
                     let start = output.length
                     output.append(NSAttributedString(string: "\(session.authorName(message)) · \(session.displayTimestamp(message.creation))\n", attributes: [.font:NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor:NSColor.secondaryLabelColor]))
-                    if let doc = try? RichTextCodec.parse(message.html) { output.append(NativeRichText.readingString(document: doc, fontSize: fontSize)) }
+                    // Through the session's bounded cache: a render runs on
+                    // every session change, and parsing each reply again on
+                    // the main actor is the cost the cache exists to avoid.
+                    if case .parsed(let doc) = session.messageDocument(for: message) { output.append(NativeRichText.readingString(document: doc, fontSize: fontSize)) }
                     if let file = message.raw["file"].string { output.append(NSAttributedString(string: "\n📎 \(URL(string: file)?.lastPathComponent ?? "Attachment") · open the thread window to preview")) }
                     output.append(NSAttributedString(string: UserDefaults.standard.bool(forKey: "compactMessages") ? "\n" : "\n\n")); messageRanges.append((NSRange(location: start, length: output.length - start), message))
                 }

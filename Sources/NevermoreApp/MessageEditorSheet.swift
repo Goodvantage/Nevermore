@@ -184,7 +184,11 @@ import NevermoreCore
 
     private func currentDocument() throws -> RichDocument {
         if mode == .visual { return try NativeRichText.document(from: composer.attributedString()) }
-        return sourceText == sourceBaseline ? baselineDocument : try RavenMarkdown.document(from: sourceText)
+        // An unchanged source still owns its original document: linking it
+        // directly keeps metadata a Markdown round trip would not.
+        return sourceText == sourceBaseline
+            ? baselineDocument.linkingWebAddresses()
+            : try RavenMarkdown.linkedDocument(from: sourceText)
     }
 
     private func switchMode(to next: Mode) throws {

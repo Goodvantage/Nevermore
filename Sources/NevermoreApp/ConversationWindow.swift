@@ -551,11 +551,45 @@ import NevermoreCore
         default: return false
         }
     }
+    /// The link under the pointer when the context menu opened, if any.
+    private(set) var contextLink: (value: Any, index: Int)?
+    /// The `.link` value of the glyph under `point`, only when the point is
+    /// on that glyph rather than beside it at the end of a line.
+    func link(at point: NSPoint) -> (value: Any, index: Int)? {
+        guard let layout = layoutManager, let container = textContainer, let storage = textStorage, storage.length > 0 else { return nil }
+        let origin = textContainerOrigin
+        let local = NSPoint(x: point.x - origin.x, y: point.y - origin.y)
+        let glyph = layout.glyphIndex(for: local, in: container)
+        guard glyph < layout.numberOfGlyphs, layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(local) else { return nil }
+        let index = layout.characterIndexForGlyph(at: glyph)
+        guard index < storage.length, let value = storage.attribute(.link, at: index, effectiveRange: nil) else { return nil }
+        return (value, index)
+    }
+    /// Whether `point` is level with a line of text, rather than in the
+    /// blank space above or below all of it.
+    func isLevelWithText(_ point: NSPoint) -> Bool {
+        guard let layout = layoutManager, let container = textContainer, layout.numberOfGlyphs > 0 else { return false }
+        let local = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        let line = layout.lineFragmentRect(forGlyphAt: layout.glyphIndex(for: local, in: container), effectiveRange: nil)
+        return local.y >= line.minY && local.y < line.maxY
+    }
     override func menu(for event: NSEvent) -> NSMenu? {
-        if selectedRange().length == 0 {
-            let point = convert(event.locationInWindow, from: nil)
-            setSelectedRange(NSRange(location: characterIndexForInsertion(at: point), length: 0))
+        let point = convert(event.locationInWindow, from: nil)
+        contextLink = link(at: point)
+        // The menu is about what is under the pointer. NSTextView leaves a
+        // selection where it was on a right-click elsewhere, so a click
+        // outside the selection moves the caret there, as one without a
+        // selection does, and the message commands act on the clicked
+        // message. A click inside the selection keeps it for Copy, and so
+        // does one in the blank space above or below the text: the nearest
+        // character there belongs to no message under the pointer.
+        let index = characterIndexForInsertion(at: point)
+        let insideSelection = selectedRanges.contains { value in
+            let range = value.rangeValue
+            return range.length > 0 && index >= range.location && index <= NSMaxRange(range)
         }
+        let keepsSelection = insideSelection || (selectedRange().length > 0 && !isLevelWithText(point))
+        if !keepsSelection { setSelectedRange(NSRange(location: index, length: 0)) }
         onUserSelection?()
         if let custom = messageMenu?() { return custom }
         let menu = super.menu(for: event) ?? NSMenu()
@@ -653,6 +687,7 @@ import NevermoreCore
     let earlierProgress = NSProgressIndicator()
     /// The day being read, shown under the toolbar while the reader scrolls.
     let dayPill = FloatingDayPill()
+    let transcriptEdge = TranscriptTopEdge()
     var dayPillCenter: NSLayoutConstraint?
     var dayPillFade: Task<Void, Never>?
     /// A trackpad gesture or scroller drag is moving the transcript.
@@ -663,6 +698,9 @@ import NevermoreCore
     let sidebarBackdrop = ThemeBackdropView(role: .sidebar)
     var composerHeight: NSLayoutConstraint!
     var hoveredMessageID: String?
+    /// Whether the pointer's last hover event was inside the transcript. A
+    /// visible bar is repositioned on layout only while that is true.
+    var isHoverPointerInside = false
     var autoEarlierFirstID: String?
     var isLoadingEarlier = false
     var rows: [RavenChannel] = []
@@ -678,7 +716,9 @@ import NevermoreCore
     var attachments: [StagedAttachment] = []
     var promisedReceives: [UUID: Task<Void, Never>] = [:]
     var replyTo: String?
-    var editing: RavenMessage?
+    /// The message an open edit replaces. Reply waits for the edit to end,
+    /// so a hover bar on screen drops or regains that button.
+    var editing: RavenMessage? { didSet { if (oldValue == nil) != (editing == nil) { followHoverBarAfterReflow() } } }
     var threadRoot: RavenMessage?
     var threadContextTask: Task<Void, Never>?
     var applyingDraft = false
@@ -1082,7 +1122,7 @@ import NevermoreCore
         updateWindowTitle(); hideHoverBar(); transcript.highlightRect = nil; transcript.caretMessageLocation = nil; autoEarlierFirstID = nil
         if self.ink.renderedConversation != channel.id { ink.reset() }
         session?.intentionallyUnread.remove(channel.id)
-        if let session { app.lastConversation = (session.account.id, channel.id) }
+        if let session, !session.demo { app.lastConversation = (session.account.id, channel.id) }
         session?.attach(window: windowID, channelID: channel.id); refreshSidebar(); restoreDraft(); render()
         guard let session else { return }
         loadThreadContext()
@@ -1206,13 +1246,19 @@ import NevermoreCore
                 // after it; restoring the raw offset would land in another
                 // message, and the Message menu would act on the wrong row.
                 let selection = self.transcript.selectedRange()
-                let caret: (id: String, offset: Int)? = selection.length == 0
+                // Opening a conversation leaves the previous one's text on
+                // screen until this render. Its caret or selection means
+                // nothing here: restored, it would land on an arbitrary
+                // message, and Reply in Thread or React would act on it.
+                let sameConversation = self.rangesShowCurrentConversation
+                let caret: (id: String, offset: Int)? = sameConversation && selection.length == 0
                     ? self.messageRanges.first(where: { NSLocationInRange(selection.location, $0.0) })
                         .map { ($0.1.id, selection.location - $0.0.location) }
                     : nil
                 // A caret at the very end of the text is past every
                 // half-open message range; it belongs to the last message.
                 let endCaret: (id: String, offset: Int)? = caret == nil
+                    && sameConversation
                     && selection.length == 0
                     && selection.location == self.transcript.textStorage?.length
                     ? self.messageRanges.max(by: { NSMaxRange($0.0) < NSMaxRange($1.0) })
@@ -1292,8 +1338,18 @@ import NevermoreCore
                 // they will become, so acknowledgement moves nothing. They
                 // stay out of `self.messages` and `messageRanges`: commands
                 // act on messages the server knows.
-                let pendingSends = Dictionary(uniqueKeysWithValues: operations.map { ("outbox-\($0.id.uuidString)", $0) })
-                messages.append(contentsOf: operations.map { session.pendingMessage(for: $0) })
+                // A queued send belongs at the live edge. A parked reader is
+                // at an anchor or an older-history window, where the send
+                // would land after old rows; `following` is that edge state.
+                let rendersPendingSends = following && historyUpperID == nil && requestedAnchor == nil
+                let renderedOperations = rendersPendingSends ? operations : []
+                // Keep the pending-row bookkeeping in sync with the rows this
+                // pass actually draws, so an outbox id never promises a row
+                // that is not on screen.
+                let pendingSends = Dictionary(uniqueKeysWithValues: renderedOperations.map { ("outbox-\($0.id.uuidString)", $0) })
+                if rendersPendingSends {
+                    messages.append(contentsOf: renderedOperations.map { session.pendingMessage(for: $0) })
+                }
                 var inkPending: [InkController.Pending] = []
                 var inkBodies: [String: NSRange] = [:]
                 let calendar = session.displayCalendar
@@ -1419,7 +1475,16 @@ import NevermoreCore
                     let reactions = message.raw["message_reactions"].nested
                     if let chips = ReactionChip.chips(reactions, currentUser: session.account.user) { output.append(TranscriptStyle.reactions(chips, metrics: metrics)) }
                     else if reactions != .null && reactions != .object([:]) && reactions != .array([]) { output.append(NSAttributedString(string: "\nReactions: \(self.summary(reactions))", attributes: [.font: TranscriptStyle.secondaryFont(metrics), .foregroundColor: NSColor.themeSecondaryText])) }
-                    if continues[index], !metrics.compact, output.length > bodyStart { output.addAttribute(.nevermoreGutterTime, value: session.compactTime(message.creation), range: NSRange(location: bodyStart, length: 1)) }
+                    // The time attaches to the first body character; a
+                    // continued message with no body has nothing to mark.
+                    if continues[index], output.length > bodyStart { output.addAttribute(.nevermoreGutterTime, value: session.compactTime(message.creation), range: NSRange(location: bodyStart, length: 1)) }
+                    // A thread root says so, as in Raven's web client, after the
+                    // gutter time so a pill is never taken for a body. Inside a
+                    // thread there is no nested thread to open.
+                    if pendingSend == nil, channel.raw["is_thread"].bool != true, message.raw["is_thread"].bool || session.knownThreads.contains(message.id),
+                       let link = TranscriptStyle.threadLink(for: message.id) {
+                        output.append(TranscriptMedia.threadPill(link: link, metrics: metrics, afterText: output.length > bodyStart))
+                    }
                     output.append(TranscriptStyle.separator(metrics: metrics, nextContinuesGroup: index + 1 < messages.count && continues[index + 1]))
                     if pendingSend == nil { self.messageRanges.append((NSRange(location: start, length: output.length - start), message)) }
                 }
@@ -1442,6 +1507,10 @@ import NevermoreCore
                     let fallback = self.messageRanges.first(where: { NSLocationInRange(probe, $0.0) })
                         ?? self.messageRanges.min(by: { abs($0.0.location - probe) < abs($1.0.location - probe) })
                     if let fallback { self.transcript.setSelectedRange(NSRange(location: fallback.0.location, length: 0)) }
+                } else if !sameConversation {
+                    // Where a new window's caret rests: the first day
+                    // divider, which belongs to no message.
+                    self.transcript.setSelectedRange(NSRange(location: 0, length: 0))
                 } else if NSMaxRange(selection) <= output.length {
                     self.transcript.setSelectedRange(selection)
                 }
@@ -1471,6 +1540,7 @@ import NevermoreCore
                 self.stickers.didRender()
                 self.animatedImages.update()
                 self.repositionQuickReactions()
+                self.followHoverBarAfterReflow()
                 self.seenVisible(); self.viewportKeeper.capture(); self.restorePendingInspector()
             } catch {
                 if error is CancellationError || Task.isCancelled { return }
@@ -2078,11 +2148,22 @@ import NevermoreCore
     }
     @objc func clearAttachments() { guard composer.isEditable else { return }; cancelPromisedFiles(); let ids = Set(attachments.map(\.id)); attachments = []; updateContext(); textDidChange(Notification(name: NSText.didChangeNotification, object: composer)); Task { await saveTask?.value; try? await session?.store.pruneStaging(discarding: ids) } }
     func cancelContext() { guard composer.isEditable else { return }; if editing != nil { editing = nil; if let channel, let storage = session?.sharedTextStorage[channel.id] { composer.sharedUndoManager = session?.draftUndoManagers[channel.id]; composer.useTextStorage(storage) }; displayedHTML = ""; restoreDraft() } else { replyTo = nil; textDidChange(Notification(name: NSText.didChangeNotification, object: composer)) }; updateContext() }
-    var selectedMessage: RavenMessage? { messageRanges.first { NSLocationInRange(transcript.selectedRange().location, $0.0) }?.1 }
+    /// The message under the transcript's caret. Nil while the pane still
+    /// shows the previous conversation, which navigation keeps on screen
+    /// until the first render: its rows are not this conversation's.
+    var selectedMessage: RavenMessage? {
+        guard rangesShowCurrentConversation else { return nil }
+        return messageRanges.first { NSLocationInRange(transcript.selectedRange().location, $0.0) }?.1
+    }
+    /// Whether the rendered message ranges belong to the open conversation.
+    private var rangesShowCurrentConversation: Bool {
+        guard let channel else { return false }
+        return messageRanges.first?.1.channelID == channel.id
+    }
     @objc func reply(_ sender: Any?) {
         // While an edit is open the context row says "Editing" and the edit
         // save ignores replyTo; refuse instead of dropping the reply silently.
-        guard composer.isEditable, editing == nil, let message = selectedMessage else { return }
+        guard composer.isEditable, editing == nil, let message = selectedMessage, offersMessageAction(#selector(reply(_:)), for: message) else { return }
         replyTo = message.id; updateContext(); focusComposer(); textDidChange(Notification(name: NSText.didChangeNotification, object: composer))
     }
     @objc func editMessage(_ sender: Any?) {
@@ -2099,7 +2180,7 @@ import NevermoreCore
         }
     }
     @objc func openThread(_ sender: Any?) {
-        guard let message = selectedMessage, let session else { return }
+        guard let message = selectedMessage, message.messageType != "System", let session else { return }
         if channel?.raw["is_thread"].bool == true {
             // Already inside a thread: reply in place instead of creating a
             // nested thread server-side.
@@ -2112,6 +2193,14 @@ import NevermoreCore
                   self.channel?.raw["parent_channel_id"].string.map(session.revokedChannels.contains) != true else { return }
             self.showThreadInspector(root: message)
         }
+    }
+    /// A click on a thread root's View Thread pill. The click does not move
+    /// the caret, so the message comes along in the link; the caret moves
+    /// to it first, so the thread opened and the Message menu agree.
+    func openThread(from message: RavenMessage) {
+        guard let range = messageRanges.first(where: { $0.1.id == message.id })?.0 else { return }
+        transcript.setSelectedRange(NSRange(location: range.location, length: 0))
+        openThread(nil)
     }
     @objc func openThreadWindow(_ sender: Any?) {
         // Inside a thread there is no new thread to open; a reply would create
@@ -2182,8 +2271,25 @@ import NevermoreCore
     /// A message as plain text, the way Copy Transcript writes it: spoilers
     /// stay masked and a file stands in as its name.
     static func plainBody(of message: RavenMessage) -> String {
-        guard !message.html.isEmpty else { return message.raw["file"].string.map { "[Attachment: \(URL(string: $0)?.lastPathComponent ?? "File")]" } ?? message.raw["content"].string ?? "[\(message.messageType)]" }
-        return (try? RichTextCodec.plainText(RichTextCodec.parse(message.html))) ?? "[Unsupported content]"
+        let file = message.raw["file"].string ?? ""
+        let name = URL(string: file)?.lastPathComponent ?? ""
+        let attachment = file.isEmpty ? nil : "[Attachment: \(name.isEmpty ? "File" : name)]"
+        if message.html.isEmpty {
+            return attachment ?? message.raw["content"].string ?? "[\(message.messageType)]"
+        }
+        let body = (try? RichTextCodec.plainText(RichTextCodec.parse(message.html))) ?? "[Unsupported content]"
+        // A captioned file or picture still names what is attached; the
+        // transcript card shows the file beside its caption.
+        guard let attachment else { return body }
+        guard !body.isEmpty else { return attachment }
+        // A caption that already names the file must not repeat it; match a
+        // complete mention so "quarterly.pdf.bak" does not count as one.
+        if !name.isEmpty {
+            let escaped = NSRegularExpression.escapedPattern(for: name)
+            let pattern = #"(?<![\w.-])\#(escaped)(?=$|[\s,;:!?)]|\.(?:\s|$))"#
+            if body.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil { return body }
+        }
+        return body + "\n" + attachment
     }
     /// Copies the selected message without having to select its text first.
     @objc func copyMessageText(_ sender: Any?) { copyMessageText(to: .general) }
@@ -2264,6 +2370,13 @@ import NevermoreCore
         chooser.present(on: window)
     }
     @objc func openBrowser(_ sender: Any?) { guard let session else { return }; NSWorkspace.shared.open(session.account.origin.appendingPathComponent("raven")) }
+    /// A message link's web target. Relative links resolve against the site;
+    /// only http, https and mailto open, and never with credentials in them.
+    func webLink(from link: Any) -> URL? {
+        guard let raw = (link as? URL)?.relativeString ?? link as? String, let url = URL(string: raw, relativeTo: session?.account.origin)?.absoluteURL,
+              ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil else { return nil }
+        return url
+    }
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
         if let url = link as? URL, url.scheme == InlineYouTubePlayer.command.scheme {
             if url == InlineYouTubePlayer.command, textView === transcript, !isUpdatingTranscript,
@@ -2277,7 +2390,8 @@ import NevermoreCore
         }
         if let url = link as? URL, url.scheme == "nevermore-code" { if let command = codeCommands[url] { executeCode(command) }; return true }
         if let url = link as? URL, url.scheme == "nevermore-attachment", let id = url.pathComponents.last, let message = messages.first(where: { $0.id == id }) { previewAttachment(for: message); return true }
-        guard let raw = (link as? URL)?.relativeString ?? link as? String, let url = URL(string: raw, relativeTo: session?.account.origin)?.absoluteURL, ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil else { return true }
+        if let url = link as? URL, url.scheme == TranscriptStyle.threadScheme, let id = url.pathComponents.last, let message = messages.first(where: { $0.id == id }) { openThread(from: message); return true }
+        guard let url = webLink(from: link) else { return true }
         NSWorkspace.shared.open(url); return true
     }
     @objc func quickLook(_ sender: Any?) { previewAttachment() }
@@ -2520,17 +2634,11 @@ import NevermoreCore
         // the session's parsed-document cache keeps that from parsing HTML.
         if menuItem.action == #selector(openCodeReader(_:)) { guard let message = selectedMessage, let session, case .parsed(let doc) = session.messageDocument(for: message) else { return false }; return !CodeBlocks.extract(from: doc).isEmpty }
         if menuItem.action == #selector(cancelPromisedFiles(_:)) { return !promisedReceives.isEmpty }
-        if menuItem.action == #selector(editMessage(_:)) { return selectedMessage?.owner == session?.account.user && selectedMessage != nil && editing == nil }
-        if menuItem.action == #selector(deleteMessage(_:)) { return selectedMessage?.owner == session?.account.user && selectedMessage != nil && selectedMessage?.id != editing?.id }
         if menuItem.action == #selector(copyMessageText(_:)) { return messageForCopy != nil }
         if [#selector(reply(_:)), #selector(openThread(_:)), #selector(openThreadWindow(_:)), #selector(react(_:)), #selector(saveForLater(_:)), #selector(pin(_:)), #selector(remind(_:)), #selector(vote(_:))].contains(menuItem.action) {
-            // System events carry no message actions; thread commands are
-            // meaningless inside a thread, where a reply stays in place.
-            guard let message = selectedMessage, message.messageType != "System" else { return false }
-            if [#selector(openThread(_:)), #selector(openThreadWindow(_:))].contains(menuItem.action) { return channel?.raw["is_thread"].bool != true }
-            // Reply changes the draft, which an open edit would silently drop.
-            if menuItem.action == #selector(reply(_:)) { return editing == nil }
-            return true
+            // `offersMessageAction` holds the System, thread and edit rules.
+            guard let message = selectedMessage, let action = menuItem.action else { return false }
+            return offersMessageAction(action, for: message)
         }
         // Mark-all resolves through the app delegate from any window;
         // mark-selected needs an Inbox selection, so it is disabled here.

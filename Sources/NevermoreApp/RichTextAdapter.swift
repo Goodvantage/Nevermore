@@ -11,6 +11,7 @@ extension NSAttributedString.Key {
     static let spoiler = Self("Nevermore.Spoiler")
     static let spoilerTint = Self("Nevermore.SpoilerTint")
     static let highlight = Self("Nevermore.Highlight")
+    static let inlineCode = Self("Nevermore.InlineCode")
     static let listType = Self("Nevermore.ListType")
     static let listNumber = Self("Nevermore.ListNumber")
     static let blockKind = Self("Nevermore.BlockKind")
@@ -59,6 +60,9 @@ private struct SemanticMark: Codable {
 }
 @MainActor enum NativeRichText {
     private static let spoilerColor = NSColor.secondaryLabelColor.withAlphaComponent(0.12)
+    /// The editing-purpose inline-code background, shared with Clear
+    /// Formatting so the two cannot drift apart.
+    static let editingCodeBackground = NSColor.quaternaryLabelColor.withAlphaComponent(0.12)
 
     static func settingSpoiler(_ source: [NSAttributedString.Key: Any], enabled: Bool) -> [NSAttributedString.Key: Any] {
         var result = source
@@ -102,7 +106,7 @@ private struct SemanticMark: Codable {
     static func signature(_ value: NSAttributedString) -> String {
         var parts = [value.string]
         value.enumerateAttributes(in: NSRange(location: 0, length: value.length)) { attrs, range, _ in
-            let keys: [NSAttributedString.Key] = [.font, .underlineStyle, .strikethroughStyle, .link, .semantic, .spoiler, .blockKind, .markerLength, .backgroundColor, .highlight, .listType, .listNumber, .paragraph, .generated, .paragraphStyle, .attachment]
+            let keys: [NSAttributedString.Key] = [.font, .underlineStyle, .strikethroughStyle, .link, .semantic, .spoiler, .blockKind, .inlineCode, .markerLength, .backgroundColor, .highlight, .listType, .listNumber, .paragraph, .generated, .paragraphStyle, .attachment]
             parts.append("\(range.location):\(range.length):" + keys.map { String(describing: attrs[$0] ?? "") }.joined(separator: "|"))
         }
         return parts.joined(separator: "\u{001E}")
@@ -157,7 +161,7 @@ private struct SemanticMark: Codable {
         let textColor: NSColor = reading ? .themeText : .labelColor
         let quietColor: NSColor = reading ? .themeSecondaryText : .secondaryLabelColor
         let mentionColor: NSColor = reading ? .themeLink : .linkColor
-        let codeBackground: NSColor = reading ? .themeCodeBackground : NSColor.quaternaryLabelColor.withAlphaComponent(0.12)
+        let codeBackground: NSColor = reading ? .themeCodeBackground : editingCodeBackground
         let state = RenderState()
         func append(_ string: String, _ attrs: [NSAttributedString.Key: Any]) { output.append(NSAttributedString(string: string, attributes: attrs)) }
         func encoded(_ node: RichNode) -> String {
@@ -192,7 +196,11 @@ private struct SemanticMark: Codable {
                 case "em": attrs[.font] = NSFontManager.shared.convert(currentFont, toHaveTrait: .italicFontMask)
                 case "u": attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 case "s": attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-                case "code", "pre": attrs[.font] = NSFont.monospacedSystemFont(ofSize: fontSize - 1, weight: .regular); attrs[.backgroundColor] = codeBackground
+                case "code":
+                    attrs[.font] = NSFont.monospacedSystemFont(ofSize: fontSize - 1, weight: .regular)
+                    attrs[.backgroundColor] = codeBackground
+                    attrs[.inlineCode] = true
+                case "pre": attrs[.font] = NSFont.monospacedSystemFont(ofSize: fontSize - 1, weight: .regular); attrs[.backgroundColor] = codeBackground
                 case "mark": attrs[.highlight] = true; attrs[.backgroundColor] = NSColor.systemYellow.withAlphaComponent(0.25)
                 case "a": if let href = metadata["href"], RichTextCodec.safeURL(href, allowRelative: true), let url = URL(string: href) { attrs[.link] = url }
                 default: break
@@ -516,7 +524,7 @@ private struct SemanticMark: Codable {
                     let traits = NSFontManager.shared.traits(of: font)
                     if traits.contains(.boldFontMask) { node = .element("strong", [:], [node]) }
                     if traits.contains(.italicFontMask) { node = .element("em", [:], [node]) }
-                    if traits.contains(.fixedPitchFontMask) && kind != "pre" { node = .element("code", [:], [node]) }
+                    if kind != "pre", attrs[.inlineCode] as? Bool == true || traits.contains(.fixedPitchFontMask) { node = .element("code", [:], [node]) }
                 }
                 if (attrs[.underlineStyle] as? Int ?? 0) != 0 { node = .element("u", [:], [node]) }
                 if (attrs[.strikethroughStyle] as? Int ?? 0) != 0 { node = .element("s", [:], [node]) }

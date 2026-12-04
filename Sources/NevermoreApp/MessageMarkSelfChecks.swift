@@ -45,6 +45,16 @@ import RavenProtocol
         check("a message both pinned and saved says both", shown("both-1").contains("Pinned") && shown("both-1").contains("Saved"))
         check("a message saved only by someone else and a plain one carry no mark", !shown("other-saved-1").contains("Saved") && !shown("plain-1").contains("Saved") && !shown("plain-1").contains("Pinned"))
         check("each mark has a symbol in front of its word", shown("both-1").filter { $0 == "\u{FFFC}" }.count == 2)
+        // The demo has no server; marking unread must stay local.
+        do {
+            try await session.markUnread(channelID: channel.id)
+            var count: Double = 0
+            if let row = session.unread.array.first(where: { $0["name"].string == channel.id }), case .number(let value) = row["unread_count"] { count = value }
+            check("marking a conversation unread works in the demo without a server",
+                  session.intentionallyUnread.contains(channel.id) && count > 0)
+        } catch {
+            check("marking a conversation unread failed in the demo (\(error))", false)
+        }
 
         // Copies keep the message, not the marks.
         if let range = controller.messageRanges.first(where: { $0.1.id == "both-1" })?.0 {

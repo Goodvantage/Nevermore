@@ -46,6 +46,28 @@ import RavenProtocol
             let searched = controller.messageEntries(intersecting: readable).last?.1.id
             return searched != nil && searched == controller.messageRanges.last { readable.intersects(controller.rect(for: $0.0)) }?.1.id
         }())
+        // A queued send belongs at the live edge. A history window that ends
+        // at an older message must not show it after those rows.
+        let queued = Draft(channelID: channel.id, html: "<p>Queued placeholder.</p>")
+        try await session.store.saveDraft(queued)
+        let queuedOperation = try await session.store.acceptDraft(channelID: channel.id, expected: queued)
+        controller.historyUpperID = nil
+        controller.isFollowing = true
+        controller.render(); await controller.renderTask?.value
+        check("a queued send shows at the live edge", controller.transcript.string.contains("Queued placeholder."))
+        controller.historyUpperID = "v10"
+        controller.isFollowing = false
+        controller.render(); await controller.renderTask?.value
+        check("history window still renders rows up to its bound", controller.messageRanges.last?.1.id == "v10")
+        check("a history window does not show the queued send after old rows", !controller.transcript.string.contains("Queued placeholder."))
+        controller.historyUpperID = nil
+        controller.isFollowing = true
+        controller.render(); await controller.renderTask?.value
+        check("the queued send returns at the live edge", controller.transcript.string.contains("Queued placeholder."))
+        _ = try? await session.store.takeBack(id: queuedOperation.id, channelID: channel.id, replacingDraft: nil)
+        let remaining = try? await session.store.operations(channelID: channel.id)
+        let restored = try? await session.store.draft(channelID: channel.id)
+        check("the queued send is taken back and its draft restored", remaining?.isEmpty == true && restored?.html.contains("Queued placeholder.") == true)
         return checks
     }
 }

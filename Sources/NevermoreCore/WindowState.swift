@@ -70,3 +70,45 @@ public struct SavedWindowState: Codable, Sendable, Equatable {
         self.windowID = windowID; self.accountID = accountID; self.location = location; self.workspaceID = workspaceID; self.frame = frame; self.threadRootID = threadRootID; self.tabGroupID = tabGroupID
     }
 }
+
+/// The conversation most recently shown in any window, so reopening from the
+/// Dock or choosing New Window continues where the reader left off.
+public struct LastConversation: Codable, Sendable, Equatable {
+    public var accountID: UUID
+    public var channelID: String
+    public init(accountID: UUID, channelID: String) {
+        self.accountID = accountID; self.channelID = channelID
+    }
+}
+
+/// Stores `LastConversation` in the user's defaults. One value serves the
+/// whole app; `clear(accountID:)` forgets it only when it names that account.
+public enum LastConversationStore {
+    private static let key = "lastConversation"
+
+    public static func load(from defaults: UserDefaults = .standard) -> LastConversation? {
+        guard let data = defaults.data(forKey: key) else {
+            // A non-Data legacy value is just as stale; drop it too.
+            defaults.removeObject(forKey: key)
+            return nil
+        }
+        guard let value = try? JSONDecoder().decode(LastConversation.self, from: data) else {
+            // A corrupt or legacy blob must not linger until the next save.
+            defaults.removeObject(forKey: key)
+            return nil
+        }
+        return value
+    }
+
+    public static func save(_ value: LastConversation?, to defaults: UserDefaults = .standard) {
+        guard let value, let data = try? JSONEncoder().encode(value) else {
+            defaults.removeObject(forKey: key)
+            return
+        }
+        defaults.set(data, forKey: key)
+    }
+
+    public static func clear(accountID: UUID, from defaults: UserDefaults = .standard) {
+        if let current = load(from: defaults), current.accountID == accountID { save(nil, to: defaults) }
+    }
+}

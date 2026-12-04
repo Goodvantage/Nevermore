@@ -291,6 +291,21 @@ final class LinkPreviewLoaderTests: XCTestCase {
         XCTAssertEqual(data, image)
     }
 
+    func testConcurrentImageDataCallsShareOneFetch() async {
+        let image = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        StubURLProtocol.install { _ in
+            StubURLProtocol.Response(statusCode: 200, headers: ["Content-Type": "image/png"], body: image, chunkSize: 1)
+        }
+        let loader = makeLoader(hosts: ["cdn.example.com": [Self.publicAddress]])
+        let url = URL(string: "https://cdn.example.com/cover.png")!
+        async let first = loader.imageData(for: url)
+        async let second = loader.imageData(for: url)
+        let (a, b) = await (first, second)
+        XCTAssertEqual(a, image)
+        XCTAssertEqual(b, image)
+        XCTAssertEqual(StubURLProtocol.requests().count, 1)
+    }
+
     func testImageFailureIsCached() async {
         StubURLProtocol.install { _ in
             StubURLProtocol.Response(statusCode: 404, headers: [:], body: Data())

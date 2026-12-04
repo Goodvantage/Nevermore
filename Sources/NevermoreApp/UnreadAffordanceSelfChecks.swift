@@ -297,6 +297,38 @@ import SQLite3
         retryReceipt.flushing = false
         check("Mark as Unread reports a stalled read receipt and permits retry",
               explanation.contains("Try again") && !explanation.isEmpty)
+
+        // Raven 3.2 anchors a bare mark on the newest message, even the
+        // reader's own reply, and counts only other people's messages, so
+        // the mark must name the newest message from someone else.
+        do {
+            let previousRead = retryReceipt.readRPC
+            defer { retryReceipt.readRPC = previousRead }
+            let reader = retryReceipt.account.user, peer = "peer-fixture@example.invalid"
+            func row(_ id: String, _ owner: String, _ minute: Int, type: String = "Text") -> JSONValue {
+                .object(["name": .string(id), "channel_id": .string("anchor-fixture"), "owner": .string(owner),
+                         "message_type": .string(type), "creation": .string("2026-11-08 15:0\(minute):00.000000")])
+            }
+            func serve(_ rows: [JSONValue]) {
+                retryReceipt.readRPC = { method, arguments in
+                    guard method == "raven.api.chat_stream.get_messages", arguments["channel_id"]?.string == "anchor-fixture",
+                          arguments["update_last_visit"] == .bool(false) else { throw AppError.message("Unexpected anchor fixture read.") }
+                    return .object(["messages": .array(rows)])
+                }
+            }
+            serve([row("joined", peer, 4, type: "System"), row("reply", reader, 3), row("theirs", peer, 2), row("older", peer, 1)])
+            let anchored = await retryReceipt.unreadMarkArguments(channelID: "anchor-fixture")
+            check("Mark as Unread after the reader's reply starts at the newest message from someone else",
+                  anchored["message_id"]?.string == "theirs" && anchored["channel_id"]?.string == "anchor-fixture")
+            serve([row("mine", reader, 5)])
+            let unanchored = await retryReceipt.unreadMarkArguments(channelID: "anchor-fixture")
+            check("Mark as Unread leaves the anchor to the server when only the reader wrote",
+                  unanchored["message_id"] == nil && unanchored["channel_id"]?.string == "anchor-fixture")
+            retryReceipt.readRPC = { _, _ in throw AppError.message("Simulated history read failure.") }
+            let fallback = await retryReceipt.unreadMarkArguments(channelID: "anchor-fixture")
+            check("Mark as Unread leaves the anchor to the server when the history read fails",
+                  fallback["message_id"] == nil && fallback["channel_id"]?.string == "anchor-fixture")
+        }
         return checks
     }
 }

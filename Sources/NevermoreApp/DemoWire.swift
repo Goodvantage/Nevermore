@@ -191,6 +191,14 @@ import NevermoreCore
         }
     }
 
+    /// Marking a conversation unread clears its visit, as on a server, and
+    /// the unread count follows from it.
+    func markUnread(channelID: String) async {
+        guard !session.stopped else { return }
+        await recount(channelID)
+        session.notify()
+    }
+
     /// Unread count of one conversation: other people's messages after
     /// the last visit.
     private func recount(_ channelID: String) async {

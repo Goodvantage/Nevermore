@@ -86,6 +86,9 @@ struct PendingNotificationRoute: Equatable {
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var sessions: [AccountSession] = []
     var accountRecords: [Account] = []
+    /// Set once accounts.json was read (or found absent) at launch; until
+    /// then `persistAccounts` refuses to replace it.
+    private(set) var accountRegistryRead = false
     var windows: [ConversationWindow] = []
     var login: LoginController?
     var settings: SettingsController?
@@ -102,7 +105,13 @@ struct PendingNotificationRoute: Equatable {
     let linkPreviews: any LinkPreviewLoading = LinkPreviewLoader()
     /// The conversation most recently shown in any window, so New Window and
     /// reopening from the Dock continue where the person left off.
-    var lastConversation: (accountID: UUID, channelID: String)?
+    var lastConversation: (accountID: UUID, channelID: String)? {
+        didSet {
+            LastConversationStore.save(lastConversation.map {
+                LastConversation(accountID: $0.accountID, channelID: $0.channelID)
+            })
+        }
+    }
     /// Set when a notification response names a channel this account has not
     /// loaded yet; replayed from `replayPendingNotificationRoute()`.
     private(set) var pendingNotificationRoute: PendingNotificationRoute?
@@ -152,14 +161,22 @@ struct PendingNotificationRoute: Equatable {
             // from Terminal/Finder should still bring the app forward.
             if CommandLine.arguments.contains("--demo") { Task { await startDemo() }; NSApp.activate(ignoringOtherApps: true); return }
             let file = dataRoot.appendingPathComponent("accounts.json")
-            if FileManager.default.fileExists(atPath: file.path) {
-                accountRecords = try JSONDecoder().decode([Account].self, from: Data(contentsOf: file))
-                for account in accountRecords {
-                    do {
-                        let session = try AccountSession(account: account, directory: dataRoot.appendingPathComponent(account.id.uuidString))
-                        sessions.append(session); Task { await session.start() }
-                    } catch { showError(error) }
-                }
+            let loaded = try AccountRegistry.load(from: file)
+            accountRecords = loaded.accounts; accountRegistryRead = true
+            for account in accountRecords {
+                do {
+                    let session = try AccountSession(account: account, directory: dataRoot.appendingPathComponent(account.id.uuidString))
+                    sessions.append(session); Task { await session.start() }
+                } catch { showError(error) }
+            }
+            if let aside = loaded.setAside {
+                // The notice must not claim a restored list it could not save.
+                var unsaved: Error?
+                do { try persistAccounts() } catch { unsaved = error }
+                showError(AppError.message(Self.setAsideNotice(file: aside.lastPathComponent, restored: accountRecords.count, unsaved: unsaved)))
+            }
+            if let saved = LastConversationStore.load(), sessions.contains(where: { $0.account.id == saved.accountID }) {
+                lastConversation = (saved.accountID, saved.channelID)
             }
             restoreWindows()
             if sessions.isEmpty { addAccount(nil) }
@@ -255,7 +272,17 @@ struct PendingNotificationRoute: Equatable {
         if windows.isEmpty { newWindow(nil) }
     }
     func persistAccounts() throws {
-        try JSONEncoder().encode(accountRecords).write(to: dataRoot.appendingPathComponent("accounts.json"), options: [.atomic, .completeFileProtectionUnlessOpen])
+        // Written only over a list that was read: one that could not be read
+        // at launch (or never was, as in the demo) still names every
+        // account's history, drafts and unsent messages.
+        guard accountRegistryRead else { throw AppError.message("Nevermore couldn’t read its list of accounts when it opened, so it won’t replace it. Quit Nevermore and open it again.") }
+        try AccountRegistry.save(accountRecords, to: dataRoot.appendingPathComponent("accounts.json"))
+    }
+    static func setAsideNotice(file: String, restored: Int, unsaved: Error? = nil) -> String {
+        let accounts = restored == 0 ? "none of its accounts" : restored == 1 ? "1 account" : "\(restored) accounts"
+        let notice = "Nevermore couldn’t read its list of accounts, so it kept the file as “\(file)” and restored \(accounts) from it. Accounts it couldn’t restore keep their history, drafts and unsent messages on this Mac."
+        guard let unsaved else { return notice }
+        return notice + " The restored list couldn’t be saved (\(unsaved.localizedDescription)), so it lasts only until Nevermore quits; “\(file)” still holds the original."
     }
     func add(_ incoming: Account, tokens: OAuthTokens) async throws {
         if let existing = sessions.first(where: { $0.account.origin == incoming.origin && $0.account.user == incoming.user }) {
@@ -349,18 +376,21 @@ struct PendingNotificationRoute: Equatable {
         alert.runModal()
     }
     /// What removing an account deletes. The outbox count covers every
-    /// message not yet delivered, queued or waiting for review alike.
-    static func removalContents(unsentMessages count: Int) -> String {
+    /// message not yet delivered, queued or waiting for review alike; nil
+    /// when the outbox could not be read, which must not read as none.
+    static func removalContents(unsentMessages count: Int?) -> String {
         switch count {
-        case 0: "this account’s credentials, cached history and drafts"
-        case 1: "this account’s credentials, cached history, drafts and 1 unsent message"
-        default: "this account’s credentials, cached history, drafts and \(count) unsent messages"
+        case nil: "this account’s credentials, cached history, drafts and any unsent messages (Nevermore couldn’t count them)"
+        case 0?: "this account’s credentials, cached history and drafts"
+        case 1?: "this account’s credentials, cached history, drafts and 1 unsent message"
+        case let count?: "this account’s credentials, cached history, drafts and \(count) unsent messages"
         }
     }
     func remove(_ session: AccountSession) async {
-        let ops = (try? await session.store.operations()) ?? []
+        let unsent: Int?
+        do { unsent = try await session.store.operations().count + session.store.unreadableOperationCount() } catch { unsent = nil }
         let alert = NSAlert(); alert.messageText = "Remove \(session.account.user)?"
-        alert.informativeText = "This removes \(Self.removalContents(unsentMessages: ops.count)) from this Mac. Export needed text or files first. Backups and exported files are outside this removal."
+        alert.informativeText = "This removes \(Self.removalContents(unsentMessages: unsent)) from this Mac. Export needed text or files first. Backups and exported files are outside this removal."
         alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Remove Account")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         if pendingNotificationRoute?.accountID == session.account.id.uuidString { clearNotificationRoute() }
@@ -411,6 +441,8 @@ struct PendingNotificationRoute: Equatable {
                 try persistAccounts()
                 sessions.removeAll { $0 === session }
                 accountForgotten = true
+                if lastConversation?.accountID == session.account.id { lastConversation = nil }
+                LastConversationStore.clear(accountID: session.account.id)
             } catch {
                 accountRecords = previousRecords
                 failures.append("Account registry: \(error.localizedDescription)")

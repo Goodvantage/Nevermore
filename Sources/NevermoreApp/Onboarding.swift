@@ -339,11 +339,11 @@ import UserNotifications
             control.action = #selector(change)
         }
         compact.target = self
-        compact.action = #selector(changeReading)
+        compact.action = #selector(changeCompactSpacing)
         badgeMode.target = self
         badgeMode.action = #selector(changeBadge)
         fontSize.target = self
-        fontSize.action = #selector(changeReading)
+        fontSize.action = #selector(changeTextSize)
         accountTable.dataSource = self
         accountTable.delegate = self
         accountTable.doubleAction = #selector(showAccountPreferences)
@@ -488,8 +488,11 @@ import UserNotifications
         updateAccountSelectionControls()
     }
 
+    /// Also called when the View menu or text size commands change these
+    /// preferences, so the pane never shows (or later writes) stale values.
     func reloadReadingControls() {
         Self.reloadReadingControls(slider: fontSize, label: fontLabel)
+        compact.state = UserDefaults.standard.bool(forKey: "compactMessages") ? .on : .off
     }
 
     func reloadThemeControls() {
@@ -503,10 +506,18 @@ import UserNotifications
         label.stringValue = "\(Int(size)) pt"
     }
 
-    @objc func changeReading() {
+    // Each control writes only its own preference: one that wrote both
+    // would undo a change made meanwhile from the View menu.
+    @objc func changeCompactSpacing() {
         UserDefaults.standard.set(compact.state == .on, forKey: "compactMessages")
+        renderReadingChange()
+    }
+    @objc func changeTextSize() {
         UserDefaults.standard.set(fontSize.doubleValue.rounded(), forKey: "fontSize")
         reloadReadingControls()
+        renderReadingChange()
+    }
+    private func renderReadingChange() {
         for window in app.windows {
             window.render()
             window.threadInspector?.render()
@@ -521,6 +532,7 @@ import UserNotifications
                     session.clearMessageDocuments()
                     session.memoryMessages.removeAll()
                     session.thumbnails.removeAll()
+                    session.thumbnailFailures.removeAll()
                     session.forgetAnimatedImages()
                     session.sentLinkPreviews.reset()
                     for window in app.windows where window.session === session {

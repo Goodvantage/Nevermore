@@ -9,6 +9,16 @@ import NevermoreCore
         let file = NSApp.mainMenu?.items.first { $0.submenu?.title == "File" }?.submenu
         let compose = file?.items.first { $0.title == "New Message…" }
         results.append(("New Message has an application target independent of open windows", compose?.target as AnyObject? === app && compose?.action == #selector(AppDelegate.newMessage(_:))))
+        let appMenu = NSApp.mainMenu?.items.first { $0.submenu?.title == "Nevermore" }?.submenu
+        let accountPreferences = appMenu?.items.first { $0.title == "Account Preferences…" }
+        let setStatus = appMenu?.items.first { $0.title == "Set Status…" }
+        results.append(("Account Preferences and Set Status act on the active conversation window",
+                        accountPreferences?.target as AnyObject? === app && accountPreferences?.action == #selector(AppDelegate.showActiveAccountPreferences(_:))
+                        && setStatus?.target as AnyObject? === app && setStatus?.action == #selector(AppDelegate.setActiveCustomStatus(_:))))
+        if let accountPreferences, let setStatus {
+            results.append(("the account commands are enabled while a conversation window exists",
+                            app.validateMenuItem(accountPreferences) && app.validateMenuItem(setStatus)))
+        }
         let dock = app.applicationDockMenu(NSApp)
         results.append(("the Dock exposes New Message and New Window commands", dock?.items.contains { $0.action == #selector(AppDelegate.newMessage(_:)) && $0.target as AnyObject? === app } == true && dock?.items.contains { $0.action == #selector(AppDelegate.newWindow(_:)) } == true))
         let edit = NSApp.mainMenu?.items.first { $0.submenu?.title == "Edit" }?.submenu

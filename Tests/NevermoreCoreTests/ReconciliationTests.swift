@@ -21,3 +21,15 @@ private func row(_ id: String, _ time: String, channel: String = "a") -> RavenMe
     #expect(MessageReconciliation.observedDeletions(existing: existing, snapshot: [row("a", "01", channel: "b")], channelID: "a", authoritative: true).isEmpty)
     #expect(MessageReconciliation.observedDeletions(existing: existing, snapshot: [row("a", "01"), row("a", "01")], channelID: "a", authoritative: true).isEmpty)
 }
+@Test func mergingKeepsOneRowPerMessageWithTheLatestCopy() {
+    // An acknowledged send can already be in memory from a load that raced
+    // it; a dictionary built from duplicates traps, so a merge never yields one.
+    func text(_ message: RavenMessage) -> String? { message.raw["text"].string }
+    let sent = row("sent", "02")
+    var edited = row("sent", "02")
+    if case .object(var fields) = edited.raw { fields["text"] = .string("edited"); edited = RavenMessage(raw: .object(fields)) }
+    let merged = MessageReconciliation.merging([row("old", "01"), sent, sent], [edited, row("new", "03"), edited])
+    #expect(merged.map(\.id) == ["old", "sent", "new"])
+    #expect(text(merged[1]) == "edited")
+    #expect(MessageReconciliation.merging([], []).isEmpty)
+}

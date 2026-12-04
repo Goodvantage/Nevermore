@@ -55,9 +55,11 @@ struct TranscriptMetrics: Equatable {
     let size: CGFloat
     let compact: Bool
 
-    /// Compact mode drops avatars and their column, as in Slack.
+    /// Compact mode drops avatars but keeps a narrow column for a continued
+    /// message's time. The time shrinks to fit this column, so it stays
+    /// narrower than the avatar column at every reading size.
     var avatarDiameter: CGFloat { compact ? 0 : (size * 2.3).rounded() }
-    var gutter: CGFloat { compact ? 0 : avatarDiameter + 12 }
+    var gutter: CGFloat { compact ? max(34, (size * 1.5).rounded()) : avatarDiameter + 12 }
     /// Blank space after a message whose sender continues, and after the
     /// last message of a group.
     var continuationGap: CGFloat { compact ? 0 : max(3, (size * 0.3).rounded()) }
@@ -164,13 +166,14 @@ struct TranscriptMetrics: Equatable {
     }
 
     /// Text attachments draw symbol images untinted, so the image paints
-    /// itself in the secondary text color when drawn, which resolves the
-    /// theme's dynamic color for the current appearance.
-    private static func tintedSymbol(_ name: String, label: String, pointSize: CGFloat) -> NSImage? {
+    /// itself in `color` (the secondary text color unless asked) when
+    /// drawn, which resolves the theme's dynamic color for the current
+    /// appearance.
+    static func tintedSymbol(_ name: String, label: String, pointSize: CGFloat, color: NSColor = .themeSecondaryText) -> NSImage? {
         guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: label)?.withSymbolConfiguration(.init(pointSize: pointSize - 1, weight: .medium)) else { return nil }
         let image = NSImage(size: symbol.size, flipped: false) { rect in
             symbol.draw(in: rect)
-            NSColor.themeSecondaryText.set()
+            color.set()
             rect.fill(using: .sourceAtop)
             return true
         }
@@ -247,10 +250,17 @@ struct TranscriptMetrics: Equatable {
 
     /// A click on a received attachment opens its preview. The message id
     /// travels in the link so the click finds the message without a caret.
-    static func attachmentLink(for messageID: String) -> URL? {
+    static func attachmentLink(for messageID: String) -> URL? { messageLink(scheme: "nevermore-attachment", messageID: messageID) }
+
+    static let threadScheme = "nevermore-thread"
+    /// A click on a thread root's View Thread pill opens that thread; the
+    /// message id travels in the link, as an attachment's does.
+    static func threadLink(for messageID: String) -> URL? { messageLink(scheme: threadScheme, messageID: messageID) }
+
+    private static func messageLink(scheme: String, messageID: String) -> URL? {
         var allowed = CharacterSet.urlPathAllowed; allowed.remove(charactersIn: "/?#%")
         guard let id = messageID.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
-        return URL(string: "nevermore-attachment://message/\(id)")
+        return URL(string: "\(scheme)://message/\(id)")
     }
 
     /// "Not sent · Needs review · reason", under a send the outbox cannot

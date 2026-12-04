@@ -233,6 +233,38 @@ import RavenProtocol
         view.select(tab: .messages)
         try await settle()
 
+        // A presence change reaches a People row without rerunning the query.
+        controller.search.stringValue = "pat"
+        view.queryChanged("pat", immediately: true)
+        view.select(tab: .people)
+        // Let the query's own results finish, so a feed completion cannot
+        // masquerade as the presence observer's reload.
+        try await settle()
+        func peopleRow() -> Int? { view.items.firstIndex(where: { $0.key == "p:peer" }) }
+        func peopleLabel() -> String? {
+            guard let row = peopleRow(), let rowView = view.table.rowView(atRow: row, makeIfNecessary: true) else { return nil }
+            return InteractionSelfChecks.descendants(rowView, of: SearchCell.self).compactMap { $0.accessibilityLabel() }.first
+        }
+        for _ in 0..<100 where peopleLabel() == nil { try? await Task.sleep(for: .milliseconds(20)) }
+        let presenceBefore = peopleLabel() ?? ""
+        let reloadsBefore = view.reloadCount
+        let criteriaBefore = view.feed.criteria
+        session.activeUsers.insert("peer")
+        NotificationCenter.default.post(name: .sessionPresenceChanged, object: session)
+        var observerReloaded = false
+        for _ in 0..<100 {
+            if view.reloadCount > reloadsBefore { observerReloaded = true; break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        for _ in 0..<100 where !(peopleLabel() ?? "").contains("Active") { try? await Task.sleep(for: .milliseconds(20)) }
+        results.append(("a presence change reaches a People row without a new query",
+                        !presenceBefore.contains("Active") && observerReloaded && view.feed.criteria == criteriaBefore
+                            && (peopleLabel() ?? "").contains("Active")))
+        session.activeUsers.remove("peer")
+        NotificationCenter.default.post(name: .sessionPresenceChanged, object: session)
+        view.select(tab: .messages)
+        try await settle()
+
         // A link whose message was deleted goes, as messages and files do.
         var linked = SearchFeed.Results()
         linked.links = .loaded([.object(["message_id": .string("gone-link"), "channel_id": .string("news"), "url": .string("https://example.invalid/")])])

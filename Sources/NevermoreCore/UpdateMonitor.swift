@@ -1,5 +1,16 @@
 import Foundation
 
+/// Where `UpdateMonitor` keeps its decisions: the standard user defaults in
+/// the app. Checks pass an in-memory store, because every `UserDefaults`
+/// suite they would open leaves a preference file behind, even after
+/// `removePersistentDomain(forName:)` empties it.
+public protocol UpdatePreferenceStore: AnyObject {
+    func object(forKey defaultName: String) -> Any?
+    func string(forKey defaultName: String) -> String?
+    func set(_ value: Any?, forKey defaultName: String)
+}
+extension UserDefaults: UpdatePreferenceStore {}
+
 /// Owns the application-wide check, schedule and persisted notice decisions.
 /// All windows observe this one state; no account or chat data enters it.
 @MainActor public final class UpdateMonitor {
@@ -19,7 +30,7 @@ import Foundation
     public var onChange: (() -> Void)?
     public var onAnnouncement: ((ReleaseOffer) -> Void)?
 
-    private let defaults: UserDefaults
+    private let defaults: any UpdatePreferenceStore
     private let scheduling: Scheduling
     private let fetch: @Sendable (ReleaseVersion) async throws -> ReleaseOffer?
     private let sleep: @Sendable (Duration) async throws -> Void
@@ -31,7 +42,7 @@ import Foundation
     private var manuallyRequested = false
     private var stopped = false
 
-    public init(runningVersion: ReleaseVersion, defaults: UserDefaults = .standard, scheduling: Scheduling = .automatic,
+    public init(runningVersion: ReleaseVersion, defaults: any UpdatePreferenceStore = UserDefaults.standard, scheduling: Scheduling = .automatic,
                 fetch: @escaping @Sendable (ReleaseVersion) async throws -> ReleaseOffer? = { try await ReleaseCheck().fetch(for: $0) },
                 sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.runningVersion = runningVersion

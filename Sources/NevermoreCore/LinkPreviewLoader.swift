@@ -164,6 +164,8 @@ public actor LinkPreviewLoader: LinkPreviewLoading {
 
     private var imageCache: [String: ImageEntry] = [:]
     private var imageLRU: [String] = []
+    /// Concurrent asks for one picture share one fetch, as previews do.
+    private var imageInFlight: [String: Task<Data?, Never>] = [:]
 
     public init() {
         self.resolver = SystemHostResolver()
@@ -207,7 +209,11 @@ public actor LinkPreviewLoader: LinkPreviewLoading {
             touchImage(key)
             return cached.data
         }
-        let data = await fetch(url, kind: .image)?.data
+        if let existing = imageInFlight[key] { return await existing.value }
+        let task = Task { await self.fetch(url, kind: .image)?.data }
+        imageInFlight[key] = task
+        let data = await task.value
+        imageInFlight[key] = nil
         storeImage(data, forKey: key)
         return data
     }

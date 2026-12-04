@@ -27,9 +27,17 @@ public enum RichTextError: LocalizedError {
 }
 public enum RichTextCodec {
     public static let maximumBytes = 1_048_576
+#if DEBUG
+    /// Documents parsed, for self-checks that measure avoided work. Main-actor
+    /// only; not thread-safe.
+    nonisolated(unsafe) public static var parseCount = 0
+#endif
     private static let allowed: Set<String> = ["p","br","strong","em","u","s","code","pre","a","ul","ol","li","blockquote","hr","table","colgroup","col","thead","tbody","tfoot","tr","td","th","mark","span","img"]
     private static let dropped: Set<String> = ["script","style","iframe","object","embed","form","input","button","video","audio","svg","math","link","meta","base"]
     public static func parse(_ html: String) throws -> RichDocument {
+#if DEBUG
+        Self.parseCount += 1
+#endif
         guard html.utf8.count <= maximumBytes else { throw RichTextError.tooLarge }
         let document = try SwiftSoup.parseBodyFragment(html)
         var warnings: [String] = []; var count = 0

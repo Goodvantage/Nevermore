@@ -113,6 +113,42 @@ import RavenProtocol
             editor.undo(nil)
             let restored = try RichTextCodec.html(NativeRichText.document(from: editor.attributedString()))
             check("clear formatting can be undone", restored.contains("<s>strike</s>") && restored.contains("<strong>link</strong>"))
+            editor.textStorage?.setAttributedString(NativeRichText.attributedString(document: try RichTextCodec.parse(#"<p><code>code</code> text</p>"#)))
+            editor.setSelectedRange(NSRange(location: 0, length: 4))
+            editor.undoManager?.removeAllActions()
+            editor.clearFormatting(nil)
+            try await finishInputEvent(editor)
+            let clearedCode = editor.attributedString()
+            let codeFont = clearedCode.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+            let codeBackground = clearedCode.attribute(.backgroundColor, at: 0, effectiveRange: nil) as? NSColor
+            check("clear formatting removes the inline-code background with its font",
+                  codeFont.map { !NSFontManager.shared.traits(of: $0).contains(.fixedPitchFontMask) } == true && codeBackground == nil)
+            let clearedCodeHTML = try RichTextCodec.html(NativeRichText.document(from: clearedCode))
+            check("clear formatting drops the code markup", !clearedCodeHTML.contains("<code>"))
+            editor.undo(nil)
+            let undoneCode = editor.attributedString()
+            check("clear formatting of inline code can be undone",
+                  (undoneCode.attribute(.font, at: 0, effectiveRange: nil) as? NSFont).map { NSFontManager.shared.traits(of: $0).contains(.fixedPitchFontMask) } == true
+                  && (undoneCode.attribute(.backgroundColor, at: 0, effectiveRange: nil) as? NSColor) != nil)
+            // A pasteboard round trip drops custom attributes and recreates
+            // the color as calibrated RGB; the fixed-pitch fallback must
+            // still clear the background.
+            let pastedCode = NativeRichText.attributedString(document: try RichTextCodec.parse(#"<p><code>code</code></p>"#))
+            let recalibrated = NSMutableAttributedString(attributedString: pastedCode)
+            let codeRange = NSRange(location: 0, length: 4)
+            recalibrated.removeAttribute(.inlineCode, range: codeRange)
+            recalibrated.addAttribute(.backgroundColor, value: NSColor.systemRed, range: codeRange)
+            editor.textStorage?.setAttributedString(recalibrated)
+            editor.setSelectedRange(codeRange)
+            editor.undoManager?.removeAllActions()
+            editor.clearFormatting(nil)
+            try await finishInputEvent(editor)
+            check("clear formatting clears a recreated inline-code background",
+                  (editor.attributedString().attribute(.backgroundColor, at: 0, effectiveRange: nil) as? NSColor) == nil)
+            let codeBlock = try RichTextCodec.html(NativeRichText.document(
+                from: NativeRichText.attributedString(document: try RichTextCodec.parse(#"<pre><code>sample</code></pre>"#))))
+            check("a code block keeps exactly one code element",
+                  codeBlock.contains("<pre><code>sample</code></pre>") && !codeBlock.contains("<code><code>"))
             editor.setSelectedRange(NSRange(location: 0, length: 0))
             check("clear formatting is unavailable without a selection", !editor.canClearFormatting())
             editor.textStorage?.setAttributedString(NativeRichText.attributedString(document: original))

@@ -157,6 +157,14 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
     var pictureSizes: [String: CGSize] = [:]
     private static let maximumPictureSizes = 4096
     var thumbnailRequests = Set<String>()
+    /// Pictures that failed, by message, so a visible row does not download
+    /// again on every scroll and render. A rejected or undecodable file waits
+    /// for the message's path to change; a failed download waits out
+    /// `inlineImageRetryDelay`, as GIFs and link-preview pictures do.
+    var thumbnailFailures: [String: (path: String, retryAt: Date?, recordedAt: Date)] = [:]
+    private static let maximumThumbnailFailures = 512
+    /// Replaces the authenticated download in self-checks.
+    var thumbnailDownload: (@MainActor (URL) async throws -> Data)?
     /// Frames of animated images (GIF uploads and GIFs embedded in message
     /// bodies), by `AnimatedImageKey`. Thumbnails keep the first frame.
     let animatedImages = AnimatedImageCache()
@@ -213,12 +221,13 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
     var notificationChannels = Set<String>()
     /// Messages and batches already notified, newest kept.
     var notifiedIDs = RecentIdentifiers(capacity: 1000)
-    /// Rows read per notification lookup. A heuristic, not a correctness
-    /// bound: a burst of 5+ of the reader's own newer rows can still push an
-    /// incoming message out of the page. The durable fix is a cursor "after"
-    /// the per-channel high-water mark; until the API offers one, this keeps
-    /// the common multi-device case from dropping the notification.
-    private static let notificationPageLimit = 50
+    /// Rows read per lookup of the newest incoming message, for a
+    /// notification or a Mark as Unread anchor. A heuristic, not a
+    /// correctness bound: a burst of 50+ of the reader's own newer rows can
+    /// still push an incoming message out of the page. The durable fix is a
+    /// cursor "after" the per-channel high-water mark; until the API offers
+    /// one, this keeps the common multi-device case working.
+    private static let newestPageLimit = 50
     var unread: JSONValue = .null
     var unreadNotificationIDs = Set<String>()
     /// Unread conversations in which a mention arrived while the app was
@@ -513,7 +522,12 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
         let threads = Set(interests.values).subtracting(channels.map(\.id))
         let revoked = Set(channels.map(\.id)).subtracting(allowed)
         revokedChannels.formUnion(revoked); revokedChannels.subtract(allowed)
-        if !revoked.isEmpty { generation += 1; thumbnails.removeAll(); thumbnailOrder.removeAll(); pictureSizes.removeAll(); forgetAnimatedImages() }
+        if !revoked.isEmpty { generation += 1; thumbnails.removeAll(); thumbnailOrder.removeAll(); thumbnailFailures.removeAll(); pictureSizes.removeAll(); forgetAnimatedImages() }
+        // A thread denied earlier in the session must follow its parent's
+        // current access, not the one denial that marked it. Only the rooms
+        // this session currently shows are candidates, so a thread the server
+        // deleted earlier cannot accumulate as permanently permitted.
+        revokedChannels.subtract(ChannelPolicy.revivedThreads(shown: threads, newlyRevoked: revoked, revoked: revokedChannels, threadParents: threadParents))
         let permitted = allowed.union(threads.filter { !channelIsRevoked($0) })
         let withdrawn = historyChannels(under: revoked)
         try await writeHistory { [store] in
@@ -543,6 +557,12 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
         }
         guard !stopped else { return }
         mentionedChannels.formIntersection(UnreadFlock.perching(channels: channels, unread: unread).keys)
+        // Access may have changed without any window attaching or detaching.
+        // setChannels emits only membership deltas, so an unchanged refresh
+        // performs no socket traffic; this still rejoins revived rooms and
+        // leaves newly revoked ones. A read-only account has no business
+        // rejoining anything.
+        if !readOnly { updateRooms() }
         setStatusAttention(nil)
         state = readOnly ? StatusLocalization.text(.maintenance) : realtimeLive ? StatusLocalization.text(.live) : StatusLocalization.text(.httpOnly)
         notify()
@@ -662,9 +682,7 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
                 if retainHistory { try await store.cacheMessages(rows) }
             }
             guard loadCanPublish(channelID, epoch: epoch, access: access) else { return }
-            var merged = Dictionary(uniqueKeysWithValues: (memoryMessages[channelID] ?? []).map { ($0.id, $0) })
-            for row in rows { merged[row.id] = row }
-            let ordered = merged.values.sorted(by: Self.order)
+            let ordered = MessageReconciliation.merging(memoryMessages[channelID] ?? [], rows)
             memoryMessages[channelID] = olderThan == nil ? Array(ordered.suffix(1500)) : Array(ordered.prefix(1500))
             notify()
         } catch {
@@ -674,7 +692,7 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
             if let e = error as? RavenError, e.isPermissionDenied {
                 guard !stopped, access == channelAccessEpoch(channelID) else { throw error }
                 revokedChannels.insert(channelID)
-                thumbnails.removeAll(); pictureSizes.removeAll(); forgetAnimatedImages(); updateRooms()
+                thumbnails.removeAll(); thumbnailFailures.removeAll(); pictureSizes.removeAll(); forgetAnimatedImages(); updateRooms()
                 let targets = historyChannels(under: [channelID])
                 let deniedAccess = channelAccessEpoch(channelID)
                 notify()
@@ -953,7 +971,7 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
                             op.state = .needsReview; op.error = StatusLocalization.text(.outboxGifReview); try await store.updateOperation(op); continue
                         }
                         try await store.acknowledge(id: op.id, messages: [row])
-                        if !retainHistory { memoryMessages[op.channelID, default: []].append(row); try await store.clearHistory(); clearMessageDocuments() }
+                        if !retainHistory { rememberAcknowledged([row], channelID: op.channelID); try await store.clearHistory(); clearMessageDocuments() }
                         continue
                     }
                     var args: [String: JSONValue] = ["channel_id": .string(op.channelID), "content": .string(op.html), "files": .array(op.attachments.compactMap(\.uploaded)), "client_id": .string(op.id.uuidString)]
@@ -972,7 +990,7 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
                         op.state = .needsReview; op.error = StatusLocalization.text(.outboxAcknowledgementReview); try await store.updateOperation(op); continue
                     }
                     try await store.acknowledge(id: op.id, messages: rows)
-                    if !retainHistory { memoryMessages[op.channelID, default: []].append(contentsOf: rows); try await store.clearHistory(); clearMessageDocuments() }
+                    if !retainHistory { rememberAcknowledged(rows, channelID: op.channelID); try await store.clearHistory(); clearMessageDocuments() }
                 } catch {
                     guard !stopped else { return }
                     op.state = .retryable
@@ -1015,6 +1033,13 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
             }
             if let error = firstVisitError { throw error }
         } catch { fail(error) }
+    }
+    /// Keeps acknowledged sends in memory when history is not retained. A
+    /// load can already hold them: Raven answers a retried client_id with
+    /// the existing message, and the server has a message before its send's
+    /// response arrives. Merged by ID, so each message is kept once.
+    private func rememberAcknowledged(_ rows: [RavenMessage], channelID: String) {
+        memoryMessages[channelID] = MessageReconciliation.merging(memoryMessages[channelID] ?? [], rows)
     }
     func cachedMessages(channelID: String, limit: Int = 500) async throws -> [RavenMessage] {
         var merged: [String: RavenMessage] = [:]
@@ -1082,8 +1107,32 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
         }
         guard !stopped else { throw CancellationError() }
         try await store.markUnread(channelID: channelID)
-        _ = try await client.rpc("raven.api.raven_channel_member.mark_channel_as_unread", arguments: ["channel_id": .string(channelID)], mutation: true)
+        // The demo has no server to tell; its unread count follows from the
+        // cleared visit, as the demo wire does for reading.
+        if demo {
+            if let demoWire { await demoWire.markUnread(channelID: channelID) } else { notify() }
+            return
+        }
+        do {
+            _ = try await client.rpc("raven.api.raven_channel_member.mark_channel_as_unread", arguments: await unreadMarkArguments(channelID: channelID), mutation: true)
+        } catch {
+            // The local mark is optimistic. Reconcile with the server if it
+            // can still answer, then surface the original failure.
+            try? await refresh()
+            throw error
+        }
         try await refresh()
+    }
+    /// Arguments for `mark_channel_as_unread`. The newest message from
+    /// someone else becomes the first unread one (see `UnreadAnchor`). A
+    /// page without one, or a failed read, leaves the choice to the server:
+    /// the mark itself still reports a failure that is not the read's.
+    func unreadMarkArguments(channelID: String) async -> [String: JSONValue] {
+        var arguments: [String: JSONValue] = ["channel_id": .string(channelID)]
+        if let page = try? await newestPage(channelID: channelID), let anchor = UnreadAnchor.newest(in: page, user: account.user) {
+            arguments["message_id"] = .string(anchor.id)
+        }
+        return arguments
     }
     func requireWritableConversation(_ channelID: String) async throws {
         guard !demo else { throw AppError.message("Demo mode does not send changes to Raven.") }
@@ -1127,12 +1176,23 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
         guard message.messageType == "Image", thumbnails[message.id] == nil, !thumbnailRequests.contains(message.id), thumbnailRequests.count < 2,
               let path = message.raw["file"].string, let url = try? RavenAttachmentURL.resolve(path, origin: account.origin),
               SiteOrigin.sameOrigin(url, account.origin), !demo, !stopped else { return }
+        if let failure = thumbnailFailures[message.id], failure.path == path, failure.retryAt.map({ Date() < $0 }) ?? true { return }
         thumbnailRequests.insert(message.id)
         let generation = self.generation
+        func failed(retryAt: Date?) {
+            // At the bound, the oldest record gives way; the rest keep their
+            // waits, so a full memo does not set off a round of downloads.
+            if thumbnailFailures.count >= Self.maximumThumbnailFailures, thumbnailFailures[message.id] == nil,
+               let oldest = thumbnailFailures.min(by: { $0.value.recordedAt < $1.value.recordedAt })?.key {
+                thumbnailFailures.removeValue(forKey: oldest)
+            }
+            thumbnailFailures[message.id] = (path, retryAt, Date())
+        }
         Task {
             defer { thumbnailRequests.remove(message.id) }
             do {
-                let data = try await client.download(url, maximumBytes: Self.imageDownloadBytes)
+                let data: Data
+                if let download = thumbnailDownload { data = try await download(url) } else { data = try await client.download(url, maximumBytes: Self.imageDownloadBytes) }
                 let decoded = await Task.detached(priority: .utility) { () -> (CGImage, AnimatedImage?)? in
                     guard data.count <= Self.imageDownloadBytes, let source = CGImageSourceCreateWithData(data as CFData, nil),
                           let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -1144,8 +1204,10 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
                     return (still, animated)
                 }.value
                 // A conversation whose access was lost keeps none of its images.
-                guard !stopped, let (still, animated) = decoded,
-                      !ChannelPolicy.isRevoked(channelID: message.channelID, revoked: revokedChannels, threadParents: threadParents) else { return }
+                guard !stopped, !ChannelPolicy.isRevoked(channelID: message.channelID, revoked: revokedChannels, threadParents: threadParents) else { return }
+                // Too large or not an image: the same file fails the same way.
+                guard let (still, animated) = decoded else { failed(retryAt: nil); return }
+                thumbnailFailures.removeValue(forKey: message.id)
                 thumbnails[message.id] = NSImage(cgImage: still, size: NSSize(width: still.width, height: still.height)); thumbnailOrder.append(message.id)
                 while thumbnailOrder.count > 20 { thumbnails.removeValue(forKey: thumbnailOrder.removeFirst()) }
                 if pictureSizes.count >= Self.maximumPictureSizes { pictureSizes.removeAll() }
@@ -1156,7 +1218,12 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
                     animatedImages.insert(animated, for: key)
                 }
                 notify()
-            } catch { /* The named file/Quick Look fallback remains visible. */ }
+            } catch {
+                // The named file/Quick Look fallback remains visible. A file
+                // over the download limit stays over it; anything else may pass.
+                guard !stopped, !(error is CancellationError) else { return }
+                if case RavenError.resourceLimit = error { failed(retryAt: nil) } else { failed(retryAt: Date().addingTimeInterval(Self.inlineImageRetryDelay)) }
+            }
         }
     }
     nonisolated static let imageDownloadBytes = 32 * 1024 * 1024
@@ -1358,12 +1425,13 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
         content.userInfo = ["account": account.id.uuidString, "channel": channelID, "message": message.id]
         return content
     }
-    /// A burst of messages the reader sent from another device can occupy
-    /// the newest rows. Leave enough room for an incoming message behind it.
-    func notificationPage(channelID: String) async throws -> [RavenMessage] {
+    /// The newest messages, without moving the read position. A burst of
+    /// messages the reader sent from another device can occupy the newest
+    /// rows. Leave enough room for an incoming message behind it.
+    func newestPage(channelID: String) async throws -> [RavenMessage] {
         let result = try await read("raven.api.chat_stream.get_messages", [
             "channel_id": .string(channelID),
-            "limit": .number(Double(Self.notificationPageLimit)),
+            "limit": .number(Double(Self.newestPageLimit)),
             "update_last_visit": .bool(false),
         ])
         return result["messages"].array.map { RavenMessage(raw: $0) }.filter { $0.channelID == channelID }
@@ -1371,7 +1439,7 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
     func deliverNotification(channelID: String) async {
         guard shouldDeliverNotification(channelID: channelID) else { return }
         do {
-            let page = try await notificationPage(channelID: channelID)
+            let page = try await newestPage(channelID: channelID)
             // Filter already-delivered and already-seen rows before picking
             // the newest foreign one, so a delivered row cannot mask an
             // un-notified one, and a message the reader has scrolled past

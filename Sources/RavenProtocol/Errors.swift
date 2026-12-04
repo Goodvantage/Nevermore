@@ -110,8 +110,12 @@ extension RavenError: LocalizedError {
                 return "The site denied this request (HTTP \(status)\(suffix)). Your permissions may have changed or your sign-in may have expired."
             case 404:
                 return "The site could not find the requested item (HTTP 404\(suffix)). It may have been deleted."
-            case 409, 429:
-                return "The site is busy right now (HTTP \(status)\(suffix)). Try again in a moment."
+            case 409:
+                // A conflict is not throttling: the request reached the
+                // server and was refused because the resource changed.
+                return "This request conflicts with the current state (HTTP 409\(suffix)). Refresh and try again."
+            case 429:
+                return "The site is busy right now (HTTP 429\(suffix)). Try again in a moment."
             case 500...599:
                 return "The site failed to answer (HTTP \(status)\(suffix)). It may be restarting or overloaded."
             default:

@@ -3,9 +3,9 @@ import NevermoreCore
 
 @MainActor enum UpdateSelfChecks {
     static func run(app: AppDelegate) async throws -> [(String, Bool)] {
-        let suite = "NevermoreUpdateSelfCheck-\(UUID())"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        // In memory: a UserDefaults suite per run left an empty preference
+        // file in the app container every time.
+        let defaults = UpdateCheckPreferences()
         let version = ReleaseVersion("0.1.0-beta.2")!
         let data = try JSONSerialization.data(withJSONObject: ["schema": 1, "app": "nevermore", "channel": "beta", "version": "0.1.0-beta.3",
             "downloads": ["macos": ["url": "https://apps.goodvantage.cloud/nevermore/0.1.0-beta.3/Nevermore.dmg", "file": "Nevermore.dmg", "size": 10, "sha256": String(repeating: "a", count: 64)]]])
@@ -54,4 +54,12 @@ import NevermoreCore
         results.append(("General settings expose update checks and preserve the existing message controls", settings.automaticUpdates.title == "Check for updates automatically" && settings.updateCheck.action == #selector(AppDelegate.checkForUpdates) && settings.sendKey.numberOfItems == ComposerSendKey.allCases.count))
         return results
     }
+}
+
+/// The update checks' preferences, kept in memory.
+private final class UpdateCheckPreferences: UpdatePreferenceStore {
+    private var values: [String: Any] = [:]
+    func object(forKey defaultName: String) -> Any? { values[defaultName] }
+    func string(forKey defaultName: String) -> String? { values[defaultName] as? String }
+    func set(_ value: Any?, forKey defaultName: String) { values[defaultName] = value }
 }

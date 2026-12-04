@@ -106,6 +106,51 @@ struct RavenMarkdownTests {
         #expect(Self.unwrapped(try RavenMarkdown.document(from: source)) == Self.unwrapped(table))
     }
 
+    @Test func literalInlineTextEscapesMarkupAndHTMLEntities() {
+        for (text, insideHTML, expected) in [
+            ("a *b* c", false, #"a \*b\* c"#),
+            ("x ~~y~~ z", false, #"x \~\~y\~\~ z"#),
+            ("snake_case `tick` [br]", false, #"snake\_case \`tick\` \[br\]"#),
+            ("back\\slash", false, #"back\\slash"#),
+            ("&amp; stays", false, #"\&amp; stays"#),
+            ("a & b", false, "a & b"),
+            ("a < b > c", false, #"a \< b \> c"#),
+            ("a\n> quoted", false, "a\n\\> quoted"),
+            ("a *b* & <c>", true, #"a \*b\* &amp; &lt;c&gt;"#),
+            ("a</span>b", true, "a&lt;/span&gt;b")
+        ] {
+            #expect(RavenMarkdown.literalInlineText(text, insideHTML: insideHTML) == expected, Comment(rawValue: text))
+        }
+    }
+
+    @Test func formattingCommandsKeepTheSelectedCharacters() throws {
+        let selection = #"a *b* & <c> "d" [e] `f` ~~g~~ \h"#
+        func document(_ marker: (String, String), insideHTML: Bool) throws -> RichDocument {
+            let body = RavenMarkdown.literalInlineText(selection, insideHTML: insideHTML)
+            return try RavenMarkdown.document(from: marker.0 + body + marker.1)
+        }
+        for marker in [("**", "**"), ("*", "*"), ("~~", "~~")] {
+            let parsed = try document(marker, insideHTML: false)
+            #expect(RichTextCodec.plainText(parsed) == selection, Comment(rawValue: marker.0))
+        }
+        for marker in [("<u>", "</u>"), ("<mark>", "</mark>")] {
+            let parsed = try document(marker, insideHTML: true)
+            #expect(RichTextCodec.plainText(parsed) == selection, Comment(rawValue: marker.0))
+        }
+        let link = try document(("[", "](https://example.com)"), insideHTML: false)
+        #expect(RichTextCodec.plainText(link) == selection)
+        let spoiler = try document(("<span data-spoiler=\"true\">", "</span>"), insideHTML: true)
+        #expect(RichTextCodec.html(spoiler).contains("<span data-spoiler=\"true\">a *b* &amp; &lt;c&gt;"))
+        let breaking = #"a</span>b"#
+        let wrapped = RavenMarkdown.literalInlineText(breaking, insideHTML: true)
+        let parsed = try RavenMarkdown.document(from: "<span data-spoiler=\"true\">" + wrapped + "</span>")
+        #expect(RichTextCodec.html(parsed).contains("a&lt;/span&gt;b"))
+        let multiline = "a\n> quoted"
+        let escapedMultiline = RavenMarkdown.literalInlineText(multiline, insideHTML: false)
+        let parsedMultiline = try RavenMarkdown.document(from: "**" + escapedMultiline + "**")
+        #expect(RichTextCodec.plainText(parsedMultiline) == multiline)
+    }
+
     /// HTML without the paragraph and row-group wrappers that Markdown adds
     /// to list items and tables, which the exporter treats as equivalent.
     private static func unwrapped(_ document: RichDocument) -> String {

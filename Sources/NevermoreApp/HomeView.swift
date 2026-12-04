@@ -103,7 +103,14 @@ extension Notification.Name {
         for name in [Notification.Name.sessionChanged, .homeFeedChanged, .sessionAvatarsChanged, .sessionPresenceChanged, .draftChanged] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 let source = note.object as? AccountSession
-                MainActor.assumeIsolated { guard let self, source === self.owner?.session else { return }; self.setNeedsReload() }
+                MainActor.assumeIsolated {
+                    guard let self, let session = self.owner?.session, source === session else { return }
+                    // A draft change is local: refresh the draft and outbox
+                    // lists before rebuilding, so a visible Later card does not
+                    // keep the previous draft set until the freshness window.
+                    if name == .draftChanged { session.home.refreshLocal() }
+                    self.setNeedsReload()
+                }
             })
         }
         observers.append(center.addObserver(forName: .homeLayoutChanged, object: nil, queue: .main) { [weak self] _ in

@@ -3,9 +3,14 @@ import RavenProtocol
 /// UI affordances mirror the pinned Raven controller rules. The server remains
 /// authoritative; these checks never substitute for a permission check there.
 public enum ChannelPolicy {
+    /// Ancestry walks fail closed past this many visited rooms. The number is
+    /// deliberately small: real channels are one or two levels deep, and a
+    /// longer walk means corrupt or cyclic data rather than a real room.
+    private static let maximumAncestryDepth = 8
+
     public static func isRevoked(channelID: String, revoked: Set<String>, threadParents: [String: String]) -> Bool {
         var id = channelID, visited = Set<String>()
-        while visited.insert(id).inserted, visited.count <= 8 {
+        while visited.insert(id).inserted, visited.count <= Self.maximumAncestryDepth {
             if revoked.contains(id) { return true }
             guard let parent = threadParents[id] else { return false }
             id = parent
@@ -20,7 +25,7 @@ public enum ChannelPolicy {
     /// would block sends to conversations the reader can still post in.
     public static func isArchived(channelID: String, channels: [RavenChannel], threadParents: [String: String]) -> Bool {
         var id = channelID, visited = Set<String>()
-        while visited.insert(id).inserted, visited.count <= 8 {
+        while visited.insert(id).inserted, visited.count <= Self.maximumAncestryDepth {
             let channel = channels.first { $0.id == id }
             if channel?.raw["is_archived"].bool == true { return true }
             guard let parent = threadParents[id] ?? channel?.raw["parent_channel_id"].string else { return false }
@@ -49,6 +54,30 @@ public enum ChannelPolicy {
             id = parent
         }
         return (id, threadParents[id] != nil)
+    }
+
+    /// Thread rooms to keep authorized once the channel list is known. Callers
+    /// pass their candidate room IDs as `threads`; a candidate whose own ID is
+    /// in `revokedRoots` is directly revoked and never permitted, and recorded
+    /// thread-parent IDs are kept out of the root set so a caller cannot make a
+    /// thread answer for its own parent. Root revocations decide the rest: a
+    /// nested child follows the top-most access decision, and a transiently
+    /// denied intermediate room does not lock its children out. A cyclic or
+    /// over-deep ancestry still fails closed through `isRevoked`.
+    public static func permittedThreads(in threads: Set<String>, revokedRoots: Set<String>, threadParents: [String: String]) -> Set<String> {
+        let roots = revokedRoots.subtracting(threadParents.keys)
+        return threads.filter { !revokedRoots.contains($0) && !isRevoked(channelID: $0, revoked: roots, threadParents: threadParents) }
+    }
+
+    /// Thread rooms whose recorded denial no longer holds after a channel
+    /// list refresh. `shown` are the rooms the session still has open that
+    /// are not in the channel list. Only rooms with a recorded thread parent
+    /// can revive. Any other revoked room, such as a channel that left the
+    /// list while a window still shows it, stays a revoked root, so neither
+    /// it nor its threads come back.
+    public static func revivedThreads(shown: Set<String>, newlyRevoked: Set<String>, revoked: Set<String>, threadParents: [String: String]) -> Set<String> {
+        let candidates = shown.subtracting(newlyRevoked).filter { threadParents[$0] != nil }
+        return permittedThreads(in: candidates, revokedRoots: revoked.subtracting(candidates), threadParents: threadParents)
     }
 
     public static func shouldNotify(channelID: String, channels: [RavenChannel], revoked: Set<String>, threadParents: [String: String]) -> Bool {

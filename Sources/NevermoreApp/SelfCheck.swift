@@ -62,6 +62,17 @@ import NevermoreCore
         func fitsPane(_ text: NSTextView, _ scroll: NSScrollView) -> Bool { scroll.contentSize.width > 0 && abs(text.frame.width - scroll.contentSize.width) < 1 }
         check(fitsPane(first.transcript, first.transcriptScroll), "transcript document width matches its visible pane")
         check(fitsPane(first.composer, first.composerScroll), "composer document width matches its visible pane")
+        // Messages blur and fade under the toolbar instead of showing crisp
+        // beneath the title: the edge spans the toolbar plus a short fade,
+        // sits over the transcript and under the day pill, Home and search,
+        // and takes no clicks.
+        let edge = first.transcriptEdge, pane = first.contentController.view
+        let stack = pane.subviews
+        let layered: [NSView] = [first.transcriptScroll, edge, first.dayPill, first.home]
+        let order: [Int] = layered.map { view -> Int in stack.firstIndex(where: { $0 === view }) ?? -1 }
+        check(!edge.isHidden && edge.superview === pane && abs(edge.frame.height - (pane.safeAreaInsets.top + TranscriptTopEdge.fade)) < 1
+                && abs(edge.frame.width - pane.bounds.width) < 1 && order == order.sorted() && !order.contains(-1)
+                && edge.hitTest(NSPoint(x: edge.bounds.midX, y: edge.bounds.midY)) == nil, "the toolbar's soft edge covers the toolbar over the transcript and takes no clicks")
         first.window?.toolbar?.validateVisibleItems()
         let sidebarItem = first.window?.toolbar?.items.first { $0.itemIdentifier == .toggleSidebar }
         check(sidebarItem?.isEnabled == true && first.window?.contentViewController === first.splitController && first.sidebarSplitItem.behavior == .sidebar, "native sidebar toolbar command is enabled for this split view")
@@ -302,6 +313,8 @@ import NevermoreCore
         catch { check(false, "pinned and saved mark checks: \(error.localizedDescription)") }
         do { for (label, result) in try await MessageCopySelfChecks.run(app: app) { check(result, label) } }
         catch { check(false, "Copy Message Text checks: \(error.localizedDescription)") }
+        do { for (label, result) in try await ThreadLineSelfChecks.run(app: app) { check(result, label) } }
+        catch { check(false, "thread line checks: \(error.localizedDescription)") }
         do { for (label, result) in try await FloatingDayPillSelfChecks.run(app: app) { check(result, label) } }
         catch { check(false, "floating day pill checks: \(error.localizedDescription)") }
         do { for (label, result) in try await SecondaryLineSelfChecks.run(app: app) { check(result, label) } }
@@ -335,6 +348,10 @@ import NevermoreCore
         catch { check(false, "draft lifecycle checks: \(error.localizedDescription)") }
         do { for (label, result) in try await ReconciliationSelfChecks.run() { check(result, label) } }
         catch { check(false, "reconciliation checks: \(error.localizedDescription)") }
+        do { for (label, result) in try await ThumbnailSelfChecks.run() { check(result, label) } }
+        catch { check(false, "thumbnail retry checks: \(error.localizedDescription)") }
+        do { for (label, result) in try await OutboxSelfChecks.run(app: app) { check(result, label) } }
+        catch { check(false, "outbox checks: \(error.localizedDescription)") }
         for (label, result) in await HistoryCacheSelfChecks.run() { check(result, label) }
         for (label, result) in ClipboardAttachmentSelfChecks.run() { check(result, label) }
         if let index = CommandLine.arguments.firstIndex(of: "--attachment-fixture-origin") {
@@ -371,11 +388,16 @@ import NevermoreCore
         for (label, result) in await MarkdownCaretSelfChecks.runLargePaste(in: first) { check(result, label) }
         do { for (label, result) in try await ConversationDropSelfChecks.run(app: app) { check(result, label) } }
         catch { check(false, "conversation file drops: \(error.localizedDescription)") }
+        for (label, result) in ReadingSettingsSelfChecks.run(app: app) { check(result, label) }
         do { for (label, result) in try await UpdateSelfChecks.run(app: app) { check(result, label) } }
         catch { check(false, "native update checks: \(error.localizedDescription)") }
         check(AppDelegate.removalContents(unsentMessages: 0).hasSuffix("cached history and drafts"), "account removal names no unsent messages when the outbox is empty")
         check(AppDelegate.removalContents(unsentMessages: 1).hasSuffix("drafts and 1 unsent message"), "account removal says 1 unsent message")
         check(AppDelegate.removalContents(unsentMessages: 3).hasSuffix("drafts and 3 unsent messages"), "account removal says 3 unsent messages")
+        check(AppDelegate.removalContents(unsentMessages: nil).contains("any unsent messages"), "account removal does not claim an outbox it couldn't read is empty")
+        check(!AppDelegate.setAsideNotice(file: "accounts.unreadable.json", restored: 1).contains("couldn’t be saved")
+                && AppDelegate.setAsideNotice(file: "accounts.unreadable.json", restored: 1, unsaved: AppError.message("The disk is full.")).contains("couldn’t be saved (The disk is full.)"),
+              "an unreadable account list's notice says when the restored list couldn't be saved")
         do { for (label, result) in try await NativeShellSelfChecks.run(app: app) { check(result, label) } }
         catch { check(false, "native shell: \(error.localizedDescription)") }
         do { for (label, result) in try await PollSelfChecks.run(owner: first) { check(result, label) } }

@@ -362,6 +362,8 @@ extension SidebarConversationCell.Model {
     let stack = NSStackView()
     /// Anchors the quick reaction row.
     var reactButton: NSButton?
+    /// Hidden on System events, which carry no message actions.
+    var replyButton: NSButton?
     /// Hidden inside a thread, where replying stays in the current thread.
     var threadButton: NSButton?
     init() {
@@ -455,11 +457,13 @@ extension ConversationWindow {
         let chat = buildConversationPane()
         contentController = LayoutReportingViewController(view: chat)
         contentController.onLayout = { [weak self] in
-            self?.updateComposerHeight()
-            self?.updateTranscriptInsets()
-            if self?.transcript.highlightRect != nil { self?.updateMessageHighlight() }
-            self?.ink.layoutBlots()
-            self?.stickers.transcriptDidLayout()
+            guard let self else { return }
+            self.updateComposerHeight()
+            self.updateTranscriptInsets()
+            if self.transcript.highlightRect != nil { self.updateMessageHighlight() }
+            self.ink.layoutBlots()
+            self.stickers.transcriptDidLayout()
+            self.followHoverBarAfterReflow()
         }
         let contentItem = NSSplitViewItem(viewController: contentController)
         contentItem.minimumThickness = 380
@@ -609,7 +613,9 @@ extension ConversationWindow {
         let emptyDetail = NSTextField(labelWithString: Self.noAccountDetail); emptyDetail.textColor = .tertiaryLabelColor
         emptyConversation.setViews([emptyTitle, emptyDetail], in: .center); emptyConversation.orientation = .vertical; emptyConversation.spacing = 6
         // The ink overlay is last: words in flight pass over the composer glass.
-        for view in [themeBackdrop, transcriptScroll, dayPill, home, searchView, bar, jumpLatestButton, threadInspectorHiddenButton, earlierProgress, emptyConversation, ink.overlay, stickers.overlay] { view.translatesAutoresizingMaskIntoConstraints = false; chat.addSubview(view) }
+        // The top edge sits over the transcript only; the day pill, Home,
+        // search and the composer draw above it.
+        for view in [themeBackdrop, transcriptScroll, transcriptEdge, dayPill, home, searchView, bar, jumpLatestButton, threadInspectorHiddenButton, earlierProgress, emptyConversation, ink.overlay, stickers.overlay] { view.translatesAutoresizingMaskIntoConstraints = false; chat.addSubview(view) }
         NSLayoutConstraint.activate([
             searchView.topAnchor.constraint(equalTo: chat.topAnchor),
             searchView.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
@@ -631,6 +637,10 @@ extension ConversationWindow {
             themeBackdrop.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
             themeBackdrop.trailingAnchor.constraint(equalTo: chat.trailingAnchor),
             themeBackdrop.bottomAnchor.constraint(equalTo: chat.bottomAnchor),
+            transcriptEdge.topAnchor.constraint(equalTo: chat.topAnchor),
+            transcriptEdge.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
+            transcriptEdge.trailingAnchor.constraint(equalTo: chat.trailingAnchor),
+            transcriptEdge.bottomAnchor.constraint(equalTo: chat.safeAreaLayoutGuide.topAnchor, constant: TranscriptTopEdge.fade),
             transcriptScroll.topAnchor.constraint(equalTo: chat.topAnchor),
             transcriptScroll.leadingAnchor.constraint(equalTo: chat.leadingAnchor),
             transcriptScroll.trailingAnchor.constraint(equalTo: chat.trailingAnchor),
@@ -887,6 +897,7 @@ extension ConversationWindow {
         // its clip view's cursor for the space below the text. The scroll
         // view stays visible: under Classic it draws their background.
         transcript.isHidden = channel == nil
+        transcriptEdge.isHidden = channel == nil
         transcriptScroll.documentCursor = channel == nil ? nil : .iBeam
         guard let channel else {
             window.title = session == nil ? "Nevermore" : isSearching ? "Search" : "Home"
@@ -1106,6 +1117,7 @@ extension ConversationWindow {
     func updateHover(at point: NSPoint?) {
         // An open reaction row points at its message; keep the bar there.
         guard !quickReactions.isShown else { return }
+        isHoverPointerInside = point != nil
         // The bar straddles its message's top edge, over the previous
         // message. Reaching for a button must not move the bar away.
         if let point, !hoverBar.isHidden, hoverBar.superview === transcript, hoverBar.frame.contains(point) { return }
@@ -1124,13 +1136,18 @@ extension ConversationWindow {
     @discardableResult func placeHoverBar(over range: NSRange) -> Bool {
         if hoverBar.stack.arrangedSubviews.isEmpty {
             hoverBar.reactButton = hoverBar.addButton(symbol: "face.smiling", label: "React…", target: self, action: #selector(hoverReact(_:)))
-            hoverBar.addButton(symbol: "arrowshape.turn.up.left", label: "Reply", target: self, action: #selector(hoverReply(_:)))
+            hoverBar.replyButton = hoverBar.addButton(symbol: "arrowshape.turn.up.left", label: "Reply", target: self, action: #selector(hoverReply(_:)))
             hoverBar.threadButton = hoverBar.addButton(symbol: "bubble.left.and.bubble.right", label: "Reply in Thread", target: self, action: #selector(hoverThread(_:)))
             hoverBar.addButton(symbol: "ellipsis", label: "More Actions", target: self, action: #selector(hoverMore(_:)))
         }
-        // Inside a thread a reply stays in that thread; offering the command
-        // here would create a nested thread server-side.
-        hoverBar.threadButton?.isHidden = channel?.raw["is_thread"].bool == true
+        // A System event keeps only More Actions, whose menu holds its copy
+        // commands. Inside a thread a reply stays in that thread; offering
+        // the command there would create a nested thread server-side. An
+        // open edit owns the draft, so Reply waits for it to end.
+        let event = messageRanges.first(where: { $0.0.location == range.location })?.1.messageType == "System"
+        hoverBar.reactButton?.isHidden = event
+        hoverBar.replyButton?.isHidden = event || editing != nil
+        hoverBar.threadButton?.isHidden = event || channel?.raw["is_thread"].bool == true
         if hoverBar.superview !== transcript { hoverBar.translatesAutoresizingMaskIntoConstraints = true; transcript.addSubview(hoverBar) }
         let size = hoverBar.fittingSize
         let rect = highlightRect(for: range)
@@ -1148,6 +1165,7 @@ extension ConversationWindow {
     func hideHoverBar() {
         quickReactions.close()
         hoveredMessageID = nil
+        isHoverPointerInside = false
         hoverBar.isHidden = true
         transcript.hoverMessageLocation = nil
     }
@@ -1174,6 +1192,18 @@ extension ConversationWindow {
         quickReactions.reposition(to: button.convert(button.bounds, to: transcript))
     }
 
+    /// A reflow without a scroll moves the message under a visible bar: a
+    /// resize, a reading-size or theme change (reported by layout), or a
+    /// re-render that grows a row above it (which lays out no ancestor view,
+    /// so `render()` calls this itself). Keep the bar on that message, or
+    /// hide it when the message is gone. Placing it again also updates its
+    /// buttons when an edit starts or ends.
+    func followHoverBarAfterReflow() {
+        guard !hoverBar.isHidden, hoverBar.superview != nil, isHoverPointerInside else { return }
+        guard let id = hoveredMessageID, let range = messageRanges.first(where: { $0.1.id == id })?.0 else { hideHoverBar(); return }
+        if !placeHoverBar(over: range) { hideHoverBar() }
+    }
+
     private func focusHoveredMessage() -> Bool {
         guard let id = hoveredMessageID, let range = messageRanges.first(where: { $0.1.id == id })?.0 else { return false }
         transcript.setSelectedRange(NSRange(location: range.location, length: 0))
@@ -1188,18 +1218,50 @@ extension ConversationWindow {
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
     }
 
+    @objc func openContextLink(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        NSWorkspace.shared.open(url)
+    }
+    @objc func copyContextLink(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        copyLink(url, to: .general)
+    }
+    /// A web link as a URL and as text; a mail link as its bare address, as
+    /// Mail and Safari copy it.
+    func copyLink(_ url: URL, to pasteboard: NSPasteboard) {
+        pasteboard.clearContents()
+        let text = url.absoluteString
+        if text.lowercased().hasPrefix("mailto:") {
+            let address = String(text.dropFirst("mailto:".count).prefix { $0 != "?" })
+            pasteboard.setString(address.removingPercentEncoding ?? address, forType: .string)
+            return
+        }
+        pasteboard.writeObjects([url as NSURL])
+        pasteboard.setString(text, forType: .string)
+    }
     /// Context menu for the message at the caret, showing only commands that
     /// apply to that message's type and ownership.
     func messageContextMenu() -> NSMenu? {
         guard let message = selectedMessage, let session else { return nil }
         let menu = NSMenu(title: "Message")
         func add(_ title: String, _ action: Selector) { menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self }
+        // A right-click on a link offers the link itself first, as Mail and
+        // Safari do; the message's own link stays below as Copy Message Link.
+        // Only a link in this message: a click inside a selection that starts
+        // in an earlier message keeps that selection, and with it that message.
+        if let link = transcript.contextLink, messageRanges.first(where: { NSLocationInRange(link.index, $0.0) })?.1.id == message.id,
+           let url = webLink(from: link.value) {
+            for (title, action) in [("Open Link", #selector(openContextLink(_:))), (url.scheme?.lowercased() == "mailto" ? "Copy Email Address" : "Copy Link", #selector(copyContextLink(_:)))] {
+                let item = menu.addItem(withTitle: title, action: action, keyEquivalent: ""); item.target = self; item.representedObject = url
+            }
+            menu.addItem(.separator())
+        }
         if transcript.selectedRange().length > 0 { menu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: ""); menu.addItem(.separator()) }
         if message.messageType == "System" {
             // System events carry no message actions (matching Raven web); only
             // the copy commands apply to them.
             add("Copy Text", #selector(copyMessageText(_:)))
-            add("Copy Link", #selector(copyMessageLink(_:)))
+            add("Copy Message Link", #selector(copyMessageLink(_:)))
             menu.addItem(.separator())
             add("Copy Transcript", #selector(copyTranscript(_:)))
             return menu
@@ -1216,7 +1278,7 @@ extension ConversationWindow {
         add("Remind Me…", #selector(remind(_:)))
         add("Forward…", #selector(forward(_:)))
         add("Copy Text", #selector(copyMessageText(_:)))
-        add("Copy Link", #selector(copyMessageLink(_:)))
+        add("Copy Message Link", #selector(copyMessageLink(_:)))
         if message.raw["file"].string?.isEmpty == false {
             menu.addItem(.separator())
             add("Quick Look Attachment", #selector(quickLook(_:)))
@@ -1344,6 +1406,22 @@ extension ConversationWindow {
 // MARK: - Command validation
 
 extension ConversationWindow {
+    /// Whether the transcript offers `action` for `message`, beyond the
+    /// session and archive rules. System events carry no message actions,
+    /// as in Raven's web client; only the copy commands apply to them.
+    /// Thread commands are meaningless inside a thread, where a reply stays
+    /// in place. An open edit owns the draft until it ends, so Reply and
+    /// Edit wait for it, and the edited message cannot be deleted.
+    func offersMessageAction(_ action: Selector, for message: RavenMessage) -> Bool {
+        guard message.messageType != "System" else { return false }
+        switch action {
+        case #selector(openThread(_:)), #selector(openThreadWindow(_:)): return channel?.raw["is_thread"].bool != true
+        case #selector(reply(_:)), #selector(editMessage(_:)): return editing == nil
+        case #selector(deleteMessage(_:)): return message.id != editing?.id
+        default: return true
+        }
+    }
+
     /// Titles, check marks and availability for shell commands; nil defers to
     /// the message and channel rules in `validateMenuItem`.
     func validateShellCommand(_ item: NSMenuItem) -> Bool? {
@@ -1366,9 +1444,11 @@ extension ConversationWindow {
         case #selector(saveForLater(_:)), #selector(pin(_:)), #selector(remind(_:)), #selector(react(_:)), #selector(openThread(_:)), #selector(openThreadWindow(_:)), #selector(forward(_:)):
             if action == #selector(saveForLater(_:)) { item.title = Self.saveTitle(saved: selectedMessage.map { MessageMarks.isSaved($0, by: session?.account.user ?? "") } == true) }
             if action == #selector(pin(_:)) { item.title = Self.pinTitle(pinned: selectedMessage.flatMap(isPinned)) }
-            return writable && selectedMessage != nil && (action == #selector(saveForLater(_:)) || action == #selector(remind(_:)) || action == #selector(forward(_:)) || !isArchivedConversation)
+            guard writable, let message = selectedMessage, offersMessageAction(action, for: message) else { return false }
+            return action == #selector(saveForLater(_:)) || action == #selector(remind(_:)) || action == #selector(forward(_:)) || !isArchivedConversation
         case #selector(deleteMessage(_:)), #selector(editMessage(_:)):
-            return writable && composer.isEditable && selectedMessage != nil && selectedMessage?.owner == session?.account.user && !isArchivedConversation
+            guard writable, composer.isEditable, let message = selectedMessage, message.owner == session?.account.user, !isArchivedConversation else { return false }
+            return offersMessageAction(action, for: message)
         case #selector(openSidebarRowInNewWindow(_:)), #selector(openSidebarRowInNewTab(_:)), #selector(copySidebarRowLink(_:)): return hasSession
         case #selector(toggleSidebarRowFavorite(_:)), #selector(toggleSidebarRowMute(_:)), #selector(markSidebarRowUnread(_:)): return writable
         case #selector(copyConversationLink(_:)), #selector(showInfo(_:)), #selector(showPinnedMessages(_:)), #selector(showChannelFiles(_:)), #selector(showMembers(_:)), #selector(openConversationWindow(_:)), #selector(openConversationTab(_:)), #selector(printTranscript(_:)), #selector(findInTranscript(_:)):

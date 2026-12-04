@@ -7,6 +7,17 @@ public enum MessageReconciliation {
     public static func ordered(_ a: RavenMessage, _ b: RavenMessage) -> Bool {
         (a.creation, a.id) < (b.creation, b.id)
     }
+    /// `rows` merged into `existing` by message ID, in display order. The last
+    /// copy by position wins: a row in `rows` replaces one in `existing`, and
+    /// a later copy within either input replaces an earlier one. So each
+    /// message is kept once even when an input repeats it; pass the fresher
+    /// copies in `rows`.
+    public static func merging(_ existing: [RavenMessage], _ rows: [RavenMessage]) -> [RavenMessage] {
+        var merged: [String: RavenMessage] = [:]
+        for row in existing { merged[row.id] = row }
+        for row in rows { merged[row.id] = row }
+        return merged.values.sorted(by: ordered)
+    }
     public static func observedDeletions(existing: [RavenMessage], snapshot: [RavenMessage], channelID: String, authoritative: Bool) -> [String] {
         guard authoritative, !snapshot.isEmpty,
               snapshot.allSatisfy({ $0.channelID == channelID && !$0.id.isEmpty && !$0.creation.isEmpty }),

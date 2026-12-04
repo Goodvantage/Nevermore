@@ -159,6 +159,34 @@ import RavenProtocol
         } else {
             check("a caret stays on its message when earlier messages are prepended", false)
         }
+
+        // Opening another conversation carries no caret or selection over.
+        // The previous conversation's text stays on screen until the first
+        // render, so a caret restored from it would land on an arbitrary
+        // message there, and Reply in Thread or React would act on a
+        // message the reader never chose.
+        func validates(_ action: Selector) -> Bool {
+            controller.validateMenuItem(NSMenuItem(title: "", action: action, keyEquivalent: ""))
+        }
+        controller.select(channel)
+        await rendered()
+        for (label, length) in [("caret", 0), ("selection", 12)] {
+            guard let source = controller.messageRanges.first(where: { $0.1.id == "placement-650" })?.0 else {
+                check("opening another conversation carries no \(label) into it", false); continue
+            }
+            controller.transcript.setSelectedRange(NSRange(location: source.location + 2, length: length))
+            let chosen = controller.selectedMessage?.id == "placement-650" && validates(#selector(ConversationWindow.reply(_:)))
+            controller.select(other)
+            let beforeRender = controller.selectedMessage == nil
+            await rendered()
+            check("opening another conversation carries no \(label) into it",
+                  chosen && beforeRender && controller.selectedMessage == nil
+                      && controller.transcript.selectedRange() == NSRange(location: 0, length: 0)
+                      && !validates(#selector(ConversationWindow.reply(_:)))
+                      && !validates(#selector(ConversationWindow.openThread(_:))))
+            controller.select(channel)
+            await rendered()
+        }
         return checks
     }
 }

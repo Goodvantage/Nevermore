@@ -249,17 +249,27 @@ import NevermoreCore
     /// Reselects the rows whose IDs were selected before a filter was cleared,
     /// wherever they now sit in the unfiltered list.
     private func restoreSelection(matching ids: Set<String>) {
-        guard !ids.isEmpty else { return }
-        var restored = IndexSet()
-        for (index, record) in records.enumerated() {
-            guard let id = rowID(for: record), ids.contains(id) else { continue }
-            restored.insert(index)
-        }
+        let restored = rows(matching: ids)
         guard !restored.isEmpty else { return }
         table.selectRowIndexes(restored, byExtendingSelection: false)
         table.scrollRowToVisible(restored.first ?? 0)
     }
-    @objc func applySearch() { applyFilter(); table.reloadData(); updateChrome() }
+    private func rows(matching ids: Set<String>) -> IndexSet {
+        guard !ids.isEmpty else { return IndexSet() }
+        return IndexSet(records.indices.filter { rowID(for: records[$0]).map(ids.contains) == true })
+    }
+    /// Filters and reloads the rows, keeping the selection on the same
+    /// records. A reload keeps the selected row indexes, so rows arriving or
+    /// leaving above a selection would otherwise move Open, Actions… and Mark
+    /// Selected Read onto another record. A record that is gone, or one
+    /// without its own ID, leaves nothing selected.
+    func reloadKeepingSelection() {
+        let selectedIDs = Set(table.selectedRowIndexes.compactMap { records.indices.contains($0) ? rowID(for: records[$0]) : nil })
+        applyFilter(); table.reloadData()
+        table.selectRowIndexes(rows(matching: selectedIDs), byExtendingSelection: false)
+        updateChrome()
+    }
+    @objc func applySearch() { reloadKeepingSelection() }
     @objc func findNext(_ sender: Any?) { moveResult(1) }
     @objc func findPrevious(_ sender: Any?) { moveResult(-1) }
     private func moveResult(_ delta: Int) {
@@ -363,14 +373,16 @@ import NevermoreCore
         let applied = refresh ? pager.applyRefresh(filtered, generation: generation) : pager.applyAppend(filtered, generation: generation)
         if applied { pager.nextOffset = oldOffset + rows.count; pager.hasMore = CollectionPaging.hasMore(received: rows.count, pageSize: pager.pageSize) }
         guard applied else { return false }
-        applyFilter(); table.reloadData(); updateChrome()
+        reloadKeepingSelection()
         return true
     }
+    /// Runs on every change in the account. It always re-renders, because
+    /// row details show channel titles and sender names from the session.
     func restrictRevoked() {
         guard let session else { return }
         let revoked = session.revokedChannels
         pager.records.removeAll { revoked.contains($0["channel_id"].string ?? "") || revoked.contains($0["parent_channel_id"].string ?? "") }
-        applyFilter(); table.reloadData(); updateChrome()
+        reloadKeepingSelection()
     }
     func updateChrome() {
         let total = pager.records.count
@@ -508,7 +520,7 @@ import NevermoreCore
                         var fields = self.pager.records[index].object; fields["text"] = .string(edited)
                         self.pager.records[index] = .object(fields)
                     }
-                    self.applyFilter(); self.table.reloadData(); self.updateChrome()
+                    self.reloadKeepingSelection()
                 }
                 return
             }

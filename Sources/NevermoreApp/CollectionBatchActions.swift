@@ -126,7 +126,7 @@ extension CollectionWindow {
                     var fields = row.object; fields["is_read"] = .bool(!unread.contains(id))
                     return .object(fields)
                 }
-                self.applyFilter(); self.table.reloadData(); session.notify()
+                self.reloadKeepingSelection(); session.notify()
                 reconciled = true
             } catch { /* Keep the last known attention set on read failure. */ }
             guard self.active, self.batchGeneration == generation, !Task.isCancelled else { return }

@@ -21,6 +21,13 @@ import NevermoreCore
             attrs.removeValue(forKey: .strikethroughStyle)
             if attrs.removeValue(forKey: .highlight) != nil { attrs.removeValue(forKey: .backgroundColor) }
             if let font = attrs[.font] as? NSFont, attrs[.blockKind] as? String != "pre" {
+                // Inline code is marked by `.inlineCode` from the renderer, or
+                // by a fixed-pitch font after a paste or restore. Resetting
+                // only the font left the background behind.
+                if attrs.removeValue(forKey: .inlineCode) != nil
+                    || NSFontManager.shared.traits(of: font).contains(.fixedPitchFontMask) {
+                    attrs.removeValue(forKey: .backgroundColor)
+                }
                 attrs[.font] = NSFont.systemFont(ofSize: font.pointSize)
             }
             value.setAttributes(attrs, range: run)

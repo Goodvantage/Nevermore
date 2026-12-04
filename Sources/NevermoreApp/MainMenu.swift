@@ -41,8 +41,11 @@ import AppKit
         item(app, "About Nevermore", #selector(about), target: self)
         app.addItem(.separator())
         item(app, "Settings…", #selector(showSettings), ",", target: self)
-        item(app, "Account Preferences…", #selector(ConversationWindow.showCurrentAccountPreferences(_:)), ",", [.command, .option])
-        item(app, "Set Status…", #selector(ConversationWindow.setCustomStatus(_:)))
+        // The application menu is reachable from any window, so these two
+        // act on the active conversation window through the app delegate
+        // rather than only through a conversation window's responder chain.
+        item(app, "Account Preferences…", #selector(showActiveAccountPreferences(_:)), ",", [.command, .option], target: self)
+        item(app, "Set Status…", #selector(setActiveCustomStatus(_:)), target: self)
         item(app, "Add Account…", #selector(addAccount), target: self)
         app.addItem(.separator())
         item(app, "Check for Updates…", #selector(checkForUpdates), target: self)

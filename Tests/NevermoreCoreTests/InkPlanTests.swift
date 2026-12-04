@@ -62,6 +62,17 @@ final class InkPlanTests: XCTestCase {
         XCTAssertFalse(InkRules.canTakeBack(SendOperation(channelID: "general", html: "<p>x</p>", state: .sending, attempts: 0)))
     }
 
+    func testDiscardCoversWhatTakeBackCannotButNeverAFlight() {
+        // Discarding covers what Cancel Send cannot: a send that was tried,
+        // parked for review or refused. One in flight is never discarded.
+        for (state, attempts) in [(SendState.queued, 0), (.queued, 1), (.retryable, 1), (.needsReview, 0), (.needsReview, 2), (.rejected, 1)] {
+            XCTAssertTrue(InkRules.canDiscard(SendOperation(channelID: "general", html: "<p>x</p>", state: state, attempts: attempts)), "\(state) \(attempts)")
+        }
+        for state in [SendState.uploading, .sending, .acknowledged, .cancelled] {
+            XCTAssertFalse(InkRules.canDiscard(SendOperation(channelID: "general", html: "<p>x</p>", state: state, attempts: 1)), "\(state)")
+        }
+    }
+
     func testWetnessFollowsTheOutboxState() {
         XCTAssertEqual(InkWetness(.queued), .flowing)
         XCTAssertEqual(InkWetness(.uploading), .flowing)

@@ -28,7 +28,9 @@ extension Draft {
     /// previously valid HTML cache must never mask unfinished source edits.
     public func validatedHTML() throws -> String {
         if let editorState, editorState.mode == .markdown {
-            return RichTextCodec.html(try RavenMarkdown.document(from: editorState.source))
+            // The outgoing body links plain addresses, as Visual mode does.
+            // The durable source stays exactly what the reader wrote.
+            return RichTextCodec.html(try RavenMarkdown.linkedDocument(from: editorState.source))
         }
         let document = try RichTextCodec.parse(html)
         guard document.canEdit else { throw RichTextError.unsafeEdit }

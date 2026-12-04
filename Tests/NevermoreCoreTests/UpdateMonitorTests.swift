@@ -5,7 +5,7 @@ import Testing
 @MainActor struct UpdateMonitorTests {
     private let running = ReleaseVersion("1.2.2")!
     private let preferences = UpdateTestPreferences()
-    private func defaults() -> UserDefaults { preferences.value }
+    private func defaults() -> any UpdatePreferenceStore { preferences.value }
     private func offer(_ version: String = "1.2.3") throws -> ReleaseOffer {
         try #require(try ReleaseOffer.decode(ReleaseCheckTests.manifest(version: version), running: running))
     }
@@ -158,11 +158,14 @@ import Testing
     }
 }
 
-private final class UpdateTestPreferences {
-    private let name = "NevermoreUpdates-\(UUID())"
-    let value: UserDefaults
-    init() { value = UserDefaults(suiteName: name)! }
-    deinit { value.removePersistentDomain(forName: name) }
+/// In memory: a UserDefaults suite per test left one empty preference
+/// file behind each time, over a thousand on a development Mac.
+private final class UpdateTestPreferences: UpdatePreferenceStore {
+    private var values: [String: Any] = [:]
+    var value: any UpdatePreferenceStore { self }
+    func object(forKey defaultName: String) -> Any? { values[defaultName] }
+    func string(forKey defaultName: String) -> String? { values[defaultName] as? String }
+    func set(_ value: Any?, forKey defaultName: String) { values[defaultName] = value }
 }
 
 private actor ReleaseSource {
