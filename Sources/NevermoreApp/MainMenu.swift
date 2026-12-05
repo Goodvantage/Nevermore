@@ -138,7 +138,7 @@ import AppKit
 
         let view = menu("View")
         item(view, "Show Sidebar", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control])
-        item(view, "Show Thread Inspector", #selector(ConversationWindow.toggleThreadInspector(_:)), "i", [.command, .option])
+        item(view, "Show Thread", #selector(ConversationWindow.toggleThreadInspector(_:)), "i", [.command, .option])
         view.addItem(.separator())
         item(view, "Show Toolbar", #selector(NSWindow.toggleToolbarShown(_:)), "t", [.command, .option])
         item(view, "Customize Toolbar…", #selector(NSWindow.runToolbarCustomizationPalette(_:)))

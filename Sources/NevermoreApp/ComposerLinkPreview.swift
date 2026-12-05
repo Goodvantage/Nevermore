@@ -141,7 +141,7 @@ struct DemoLinkPreviews: LinkPreviewLoading {
 
     /// How strongly the card wants its preferred width. The split view
     /// holds its panes at 250 and above, a divider drag has 490, and the
-    /// thread inspector's width 500. The card stays below all of them: at a
+    /// File panel's width 500. The card stays below all of them: at a
     /// higher priority it kept the conversation wider than a narrow window.
     static let widthPriority = NSLayoutConstraint.Priority(240)
     /// Labels adapt before the card does: long text truncates, and short

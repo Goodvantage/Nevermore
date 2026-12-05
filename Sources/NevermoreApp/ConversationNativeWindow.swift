@@ -11,6 +11,32 @@ import QuickLookUI
         return editor
     }()
 
+    /// Tells the conversation when a drag of the thread pane's divider
+    /// begins and ends. AppKit takes the drag and the release through later
+    /// `sendEvent` calls, and removes its own drag constraint with the
+    /// release; it may also track a whole drag inside the press.
+    override func sendEvent(_ event: NSEvent) {
+        guard let conversation else { super.sendEvent(event); return }
+        switch event.type {
+        case .leftMouseDown:
+            // A release this window never saw ends the previous drag.
+            conversation.endThreadPaneDrag()
+            let divider = conversation.beginThreadPaneDrag(with: event)
+            super.sendEvent(event)
+            // Tracked inside the press: the button is up and its release taken.
+            if divider, NSEvent.pressedMouseButtons & 1 == 0, nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: false) == nil {
+                conversation.endThreadPaneDrag()
+            }
+        case .leftMouseUp:
+            // Lays out the last move while AppKit still holds the divider there.
+            if conversation.isDraggingThreadPane { layoutIfNeeded() }
+            super.sendEvent(event)
+            conversation.endThreadPaneDrag()
+        default:
+            super.sendEvent(event)
+        }
+    }
+
     @objc func undo(_ sender: Any?) {
         guard let conversation, conversation.inlineComposer.mode == .markdown, firstResponder === conversation.activeComposer else { undoManager?.undo(); return }
         conversation.inlineComposer.performUndo(redo: false)

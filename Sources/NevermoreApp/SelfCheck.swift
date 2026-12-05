@@ -259,13 +259,49 @@ import NevermoreCore
             check(first.threadInspector?.rows.contains(where: { $0.id == reply.id }) == true && session.interests.values.contains(parent.id), "thread inspector loads replies through the shared account session")
             first.window?.contentView?.layoutSubtreeIfNeeded()
             check(first.threadInspector.map { fitsPane($0.transcript, $0.scroll) } == true, "thread replies wrap within the inspector pane")
+            if let pane = first.threadInspector {
+                let text = pane.transcript.string
+                let rootText = ConversationWindow.plainBody(of: parent).split(separator: "\n").first.map(String.init) ?? ""
+                let root = rootText.isEmpty ? nil : text.range(of: rootText)
+                let divider = text.range(of: "1 reply\n"), replyLine = text.range(of: "Thread inspector fixture")
+                check(root != nil && divider != nil && replyLine != nil && root!.upperBound <= divider!.lowerBound && divider!.upperBound <= replyLine!.lowerBound,
+                      "the thread pane shows its root, then the reply count, then the replies")
+                check(pane.replyField.textView.isEditable && pane.replyField.textView.placeholder == ThreadReplyComposer.placeholder && pane.replyField.view.window === first.window,
+                      "the thread pane has its own reply field")
+                // The pane's stack squeezes the field; its rows keep their
+                // insets, so a quote's row sits inside the glass.
+                first.window?.contentView?.layoutSubtreeIfNeeded()
+                let plain = pane.replyField.view.frame.height
+                pane.replyField.quote(reply)
+                first.window?.contentView?.layoutSubtreeIfNeeded()
+                let quoted = pane.replyField.view.frame.height
+                pane.replyField.cancelQuote()
+                let padded = plain >= ThreadReplyComposer.minimumHeight + 5.5 && quoted - plain >= 20
+                if !padded { print("DIAGNOSTIC thread reply field heights: plain \(plain), quoted \(quoted), editor minimum \(ThreadReplyComposer.minimumHeight)") }
+                check(padded, "the thread reply field keeps its padding, and a quote adds its whole row")
+            } else { check(false, "the thread pane shows its root, then the reply count, then the replies") }
             let inspector = first.threadInspector
             first.closeThreadInspector()
-            check(!session.interests.values.contains(parent.id) && inspector?.context.stringValue == "" && inspector?.transcript.string == "", "closing the inspector releases room interest and private text")
+            // A thread window is named for who started the thread, never by
+            // a raw user ID, and its subtitle says where the thread lives.
+            let knownNames = session.userNames
+            session.userNames[parent.authorID] = "Thread Starter"
+            let named = session.localThreadChannel(root: parent)
+            session.userNames = knownNames
+            check(named.title == "Thread · Thread Starter" && named.raw["parent_channel_id"].string == parent.channelID, "a thread window is titled with the display name of whoever started the thread")
+            // The quote's "Replying to Name: text" label is private text too.
+            func labels(in view: NSView) -> [String] { ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap { labels(in: $0) } }
+            let quoteKept = inspector.map { labels(in: $0.replyField.view).contains { $0.hasPrefix("Replying to") } } ?? true
+            check(!session.interests.values.contains(parent.id) && inspector?.replyField.textView.string == "" && !quoteKept && inspector?.transcript.string == "", "closing the inspector releases room interest and private text")
             app.open(session: session, channel: RavenChannel(raw: .object(["name": .string(parent.id), "channel_name": .string("Thread fixture"), "is_thread": .bool(true), "parent_channel_id": .string(parent.channelID)])))
             if let threadWindow = app.windows.last {
                 await threadWindow.loadTask?.value; await threadWindow.threadContextTask?.value; await threadWindow.renderTask?.value
                 check(threadWindow.threadRoot?.id == parent.id && threadWindow.currentLocation()?.threadParentChannelID == parent.channelID, "thread windows retain authorized root context and a restorable parent route")
+                let threadText = threadWindow.transcript.string
+                check(threadText.contains("1 reply\n") && threadWindow.messageRanges.allSatisfy { $0.1.id != parent.id } && threadText.contains("Thread inspector fixture"),
+                      "a thread window shows its root above the replies, outside the messages its commands act on")
+                let home = session.channels.first { $0.id == parent.channelID }.map { $0.isDM ? $0.title : "#\($0.title)" }
+                check(home != nil && threadWindow.window?.subtitle.hasPrefix(home!) == true, "a thread window's subtitle names the conversation it belongs to")
                 session.revokedChannels.insert(parent.channelID); threadWindow.render()
                 check(threadWindow.threadRoot == nil && threadWindow.transcript.string.isEmpty, "parent permission revocation clears private thread-window content")
                 session.revokedChannels.remove(parent.channelID); threadWindow.close()
@@ -315,6 +351,10 @@ import NevermoreCore
         catch { check(false, "Copy Message Text checks: \(error.localizedDescription)") }
         do { for (label, result) in try await ThreadLineSelfChecks.run(app: app) { check(result, label) } }
         catch { check(false, "thread line checks: \(error.localizedDescription)") }
+        do { for (label, result) in try await ThreadHistorySelfChecks.run(app: app) { check(result, label) } }
+        catch { check(false, "thread history checks: \(error.localizedDescription)") }
+        do { for (label, result) in try await ThreadPaneWidthSelfChecks.run(app: app) { check(result, label) } }
+        catch { check(false, "thread pane width checks: \(error.localizedDescription)") }
         do { for (label, result) in try await FloatingDayPillSelfChecks.run(app: app) { check(result, label) } }
         catch { check(false, "floating day pill checks: \(error.localizedDescription)") }
         do { for (label, result) in try await SecondaryLineSelfChecks.run(app: app) { check(result, label) } }

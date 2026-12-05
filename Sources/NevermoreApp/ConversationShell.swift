@@ -604,8 +604,8 @@ extension ConversationWindow {
         threadInspectorHiddenButton.target = self; threadInspectorHiddenButton.action = #selector(openThreadInspectorInWindow(_:))
         threadInspectorHiddenButton.bezelStyle = .glass
         threadInspectorHiddenButton.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: nil); threadInspectorHiddenButton.imagePosition = .imageLeading
-        threadInspectorHiddenButton.setAccessibilityLabel("Open the hidden thread inspector in its own window")
-        threadInspectorHiddenButton.toolTip = "The window is too narrow for the thread inspector. Open the thread in its own window (⌥⌘I)."
+        threadInspectorHiddenButton.setAccessibilityLabel("Open the hidden thread in its own window")
+        threadInspectorHiddenButton.toolTip = "The window is too narrow to show the thread beside the conversation. Open the thread in its own window (⌥⌘I)."
         threadInspectorHiddenButton.isHidden = true
         earlierProgress.style = .spinning; earlierProgress.controlSize = .small; earlierProgress.isDisplayedWhenStopped = false
         earlierProgress.setAccessibilityLabel("Loading earlier messages")
@@ -906,7 +906,11 @@ extension ConversationWindow {
         }
         window.title = channel.title
         var parts: [String] = []
-        if channel.raw["is_thread"].bool { parts.append("Thread") }
+        if channel.raw["is_thread"].bool {
+            // Where the thread lives, as the pane's header shows it.
+            let parent = channel.raw["parent_channel_id"].string.flatMap { id in session?.channels.first { $0.id == id } }
+            parts.append(parent.map { $0.isDM ? $0.title : "#\($0.title)" } ?? "Thread")
+        }
         if !channel.isDM, !channel.workspace.isEmpty { parts.append(channel.workspace) }
         if isArchivedConversation { parts.append("Archived") }
         if app.sessions.filter({ !$0.stopped }).count > 1 || parts.isEmpty, let account { parts.append(account) }
@@ -1461,7 +1465,7 @@ extension ConversationWindow {
         case #selector(saveSearch(_:)): return hasSession && isSearching && SavedSearchStore.load(session?.account.id ?? UUID()).count < SavedSearchStore.limit
         case #selector(chooseConversation(_:)): return session.map { !$0.stopped } ?? true
         case #selector(toggleThreadInspector(_:)):
-            item.title = inspectorCollapsedByWidth ? "Open Thread in Window" : (threadInspector == nil || fileInspector != nil ? "Show Thread Inspector" : "Hide Thread Inspector")
+            item.title = inspectorCollapsedByWidth ? "Open Thread in Window" : (threadInspector == nil || fileInspector != nil ? "Show Thread" : "Hide Thread")
             return threadInspector != nil || selectedMessage != nil
         case #selector(toggleCompactMessages(_:)):
             item.state = UserDefaults.standard.bool(forKey: "compactMessages") ? .on : .off

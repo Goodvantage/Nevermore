@@ -98,11 +98,16 @@ struct CodeCommand {
         case .toggle:
             if expandedCode.remove(reference.key) == nil { expandedCode.insert(reference.key) }
             render()
-        case .open:
-            let reader = codeReaders[reference.key] ?? CodeReaderWindow(session: session, reference: reference)
-            reader.onClose = { [weak self] in self?.codeReaders.removeValue(forKey: reference.key) }
-            codeReaders[reference.key] = reader; reader.showWindow(nil)
+        case .open: showCodeReader(reference)
         }
+    }
+    /// The code reader for one block, shared by the transcript and the
+    /// thread pane; a block already open comes to the front.
+    func showCodeReader(_ reference: CodeReference) {
+        guard let session, !session.stopped else { return }
+        let reader = codeReaders[reference.key] ?? CodeReaderWindow(session: session, reference: reference)
+        reader.onClose = { [weak self] in self?.codeReaders.removeValue(forKey: reference.key) }
+        codeReaders[reference.key] = reader; reader.showWindow(nil)
     }
     @objc func openCodeReader(_ sender: Any?) {
         guard let message = selectedMessage, let document = try? RichTextCodec.parse(message.html) else { return }

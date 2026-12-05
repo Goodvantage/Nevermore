@@ -29,7 +29,7 @@ This is a working early implementation, **not completion of the full 1.0 plan**.
 
 The signed universal Release app's `--demo --self-check` passed **146 native checks, 0 failures**: twice consecutively under the legacy identity, then once under `ch.lkmc.Nevermore`. Coverage includes continuous cross-message selection; native editing/menus/shared sessions; marked-text and modified Return behavior; mention identity and Undo; lists, code, quotes and semantic entities; unsupported-format protection; chooser and scheduled editing; thread inspectors/restoration/parent revocation; local preferences; collection filtering, paging controls, keyboard commands and account guards; and private account-view clearing.
 
-The continuation also verifies exact code copying and real horizontal scrolling, wrapping and stale-reader invalidation; spoiler masking and metadata-free plain/RTF copying; native selection copying without presentation commands; bounded file-promise snapshots, duplicates, timeouts, path swaps, symlinks, cancellation and late cleanup; durable account-bound imports and visible provider errors; shared draft/import/acceptance barriers, revision ordering, failed-save recovery, closed-window sends, and save-before-Quit/refusal on unsaved failures. Geometry checks cover transcript/composer resizing, sidebar collapse/restoration, thread replies and the scheduled editor.
+The continuation also verifies exact code copying and real horizontal scrolling, wrapping and stale-reader invalidation; spoiler masking and metadata-free plain/RTF copying; native selection copying without presentation commands; bounded file-promise snapshots, duplicates, timeouts, path swaps, symlinks, cancellation and late cleanup; durable account-bound imports and visible provider errors; shared draft/import/acceptance barriers, revision ordering, failed-save recovery, closed-window sends, and save-before-Quit/refusal on unsaved failures. Geometry checks cover transcript/composer resizing, sidebar collapse/restoration, the thread pane's width (divider drags sent through AppKit's own tracking, narrow windows, the remembered width, the resize cursor across each divider's reach), thread replies and the scheduled editor.
 
 Each self-check run uses a disposable local demo database. Synthetic typing yields to Cocoa's automatic undo-event checkpoints before proceeding; the runner never manually closes the undo manager's automatic groups. The synthetic large-history input inserts 10,000 messages; the cache retains its configured 1,000 per-channel rows and the transcript displays at most 500, with a 4 MiB input budget. The final Release new-window render measured about **145 ms in one sample**. This is not a warm-switch/p95 benchmark or proof of the plan's memory, energy, launch and scrolling budgets.
 
@@ -695,3 +695,15 @@ All six required release secret names are configured. Their contents,
 Developer ID signing, notarization, app publication, and live sign-in under
 the new namespace still require verification. No release tag has been
 pushed at this checkpoint.
+
+## Thread reply count, 2026-12-05
+
+The reply count under a thread's first message is drawn as a label on a
+rule, and Raven's thread-opening event sits above it. Two native checks
+cover it: the renderer's order (the opening event above the count, other
+events below, also when the event is the only row) and the drawing (the
+row where a pill's top edge was matches the background, the rule's row
+does not). Both fail with the previous renderer and drawing, and the
+drawing check fails when nothing is drawn. A protocol test covers
+`RavenMessage.isThreadCreation`. Full native self-check: 1674 checks,
+0 failures.

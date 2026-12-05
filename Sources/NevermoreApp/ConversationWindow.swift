@@ -377,10 +377,17 @@ import NevermoreCore
     }
     /// NSTextView invalidates only the text it changed, inside the text
     /// container. Avatars, divider rules and chip outlines extend past it,
-    /// so every invalidation covers the full row.
+    /// so every invalidation covers the full row. It also reaches a few
+    /// points up and down: TextKit drops the spacing before the first
+    /// paragraph, so a day divider's pill at the top of the text extends
+    /// past its line, and would otherwise lose its top edge to a redraw.
     override func setNeedsDisplay(_ invalidRect: NSRect, avoidAdditionalLayout flag: Bool) {
-        super.setNeedsDisplay(NSRect(x: bounds.minX, y: invalidRect.minY, width: bounds.width, height: invalidRect.height), avoidAdditionalLayout: flag)
+        let overhang = Self.decorationOverhang
+        super.setNeedsDisplay(NSRect(x: bounds.minX, y: invalidRect.minY - overhang, width: bounds.width, height: invalidRect.height + overhang * 2), avoidAdditionalLayout: flag)
     }
+    /// How far a decoration may reach past its line: a divider pill's
+    /// 4-point padding plus its stroke.
+    private static let decorationOverhang: CGFloat = 6
     private var hoverTracking: NSTrackingArea?
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -413,9 +420,36 @@ import NevermoreCore
     /// on every pointer move, which would hide that the bar holds buttons.
     /// Reaction chips are buttons too.
     private func isOverHoverBar(_ point: NSPoint) -> Bool { subviews.contains { ($0 is MessageHoverBar || $0 is InkBlot) && !$0.isHidden && $0.frame.contains(point) } || onChipHover?(point) == true }
+    /// Who decides the cursor for a pointer over the transcript.
+    enum CursorOwner: Equatable {
+        /// A view in front of the transcript, which a press there reaches.
+        case viewInFront
+        /// The hover bar or a reaction chip: the arrow.
+        case button
+        /// A reply quote, which a click follows: the pointing hand.
+        case replyQuote
+        /// NSTextView itself: the I-beam, or a link's cursor.
+        case text
+    }
+    /// Who decides the cursor at `windowPoint`: the transcript only where a
+    /// press would reach it, hit-tested from the window's frame view so
+    /// toolbar items count too. Tracking areas ignore what lies in front of
+    /// their view, and the split view takes presses up to 2 points into the
+    /// column beside a divider: the I-beam set there hid its resize cursor.
+    func cursorOwner(atWindowPoint windowPoint: NSPoint) -> CursorOwner {
+        guard let frameView = window?.contentView?.superview, frameView.hitTest(windowPoint)?.isDescendant(of: self) == true else { return .viewInFront }
+        let point = convert(windowPoint, from: nil)
+        if isOverHoverBar(point) { return .button }
+        return replyTarget(at: point) != nil ? .replyQuote : .text
+    }
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        if isOverHoverBar(point) { NSCursor.arrow.set() } else if replyTarget(at: point) != nil { NSCursor.pointingHand.set() } else { super.mouseMoved(with: event) }
+        switch cursorOwner(atWindowPoint: event.locationInWindow) {
+        case .viewInFront: break
+        case .button: NSCursor.arrow.set()
+        case .replyQuote: NSCursor.pointingHand.set()
+        case .text: super.mouseMoved(with: event)
+        }
         hoveredCardLocation = isOverHoverBar(point) ? nil : cardLocation(at: point)
         onHover?(point)
     }
@@ -441,8 +475,12 @@ import NevermoreCore
         return index
     }
     override func cursorUpdate(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        if isOverHoverBar(point) { NSCursor.arrow.set() } else if replyTarget(at: point) != nil { NSCursor.pointingHand.set() } else { super.cursorUpdate(with: event) }
+        switch cursorOwner(atWindowPoint: event.locationInWindow) {
+        case .viewInFront: break
+        case .button: NSCursor.arrow.set()
+        case .replyQuote: NSCursor.pointingHand.set()
+        case .text: super.cursorUpdate(with: event)
+        }
     }
     /// The message a reply quote under `point` answers, if the point is on
     /// the quote's text rather than in the empty space beside it.
@@ -459,6 +497,15 @@ import NevermoreCore
     /// A click on a reply quote, after AppKit has handled it as text: a drag
     /// that selects text from a quote stays a selection.
     var onReplyQuotePress: ((String) -> Void)?
+    /// NSTextView sets the I-beam on entering, too.
+    override func mouseEntered(with event: NSEvent) {
+        switch cursorOwner(atWindowPoint: event.locationInWindow) {
+        case .viewInFront: break
+        case .button: NSCursor.arrow.set()
+        case .replyQuote: NSCursor.pointingHand.set()
+        case .text: super.mouseEntered(with: event)
+        }
+    }
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
         hoveredCardLocation = nil
@@ -629,6 +676,13 @@ import NevermoreCore
     var inspectorSplitItem: NSSplitViewItem?
     var contentController: LayoutReportingViewController!
     var threadInspector: ThreadInspector?
+    /// The open thread pane's wanted width (`ThreadPaneWidth`).
+    private var threadPaneWidth: NSLayoutConstraint?
+    /// Holds the sidebar's width while the reader drags the thread pane's
+    /// divider; nil when no such drag is under way.
+    private var sidebarHeldForThreadPaneDrag: NSLayoutConstraint?
+    /// True from a press on the thread pane's divider until its release.
+    var isDraggingThreadPane: Bool { sidebarHeldForThreadPaneDrag != nil }
     /// True while a window narrower than the inspector's minimum hid the
     /// pane. The inspector, its authorized root and its reading position
     /// stay alive until the window widens again.
@@ -720,6 +774,12 @@ import NevermoreCore
     /// so a hover bar on screen drops or regains that button.
     var editing: RavenMessage? { didSet { if (oldValue == nil) != (editing == nil) { followHoverBarAfterReflow() } } }
     var threadRoot: RavenMessage?
+    /// A thread window's newest replies arrived since it opened the thread,
+    /// so less than a page of cached replies is the whole thread. Opened at
+    /// a reply, or before they arrive, the cache may hold only a part.
+    private var threadNewestPageLoaded = false
+    /// The thread pane's message while it hands this window a command.
+    private var forwardedMessage: RavenMessage?
     var threadContextTask: Task<Void, Never>?
     var applyingDraft = false
     var isAcceptingSend = false
@@ -728,6 +788,14 @@ import NevermoreCore
     private var lastSeenReceipt: (channelID: String, creation: String)?
     var displayedHTML = ""
     var draftEncodingFailure: Error?
+    /// A draft here or in the thread pane that could not be encoded; quitting
+    /// waits until it is fixed.
+    var hasDraftEncodingFailure: Bool { draftEncodingFailure != nil || threadInspector?.replyField.draftEncodingFailure != nil }
+    /// Waits for the draft saves this window started, the thread pane's too.
+    func awaitDraftSaves() async {
+        await saveTask?.value
+        await threadInspector?.replyField.saveTask?.value
+    }
     private var draftErrorMessage: String?
     var saveTask: Task<Void, Never>?
     var loadTask: Task<Void, Never>?
@@ -908,6 +976,11 @@ import NevermoreCore
         })
         observerTokens.append(NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: composer, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateComposerHeight() }
+        })
+        // Delivered synchronously, also within a divider drag, so the pane's
+        // wanted width already matches it when AppKit ends the drag.
+        observerTokens.append(NotificationCenter.default.addObserver(forName: NSSplitView.didResizeSubviewsNotification, object: splitController.splitView, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated { self?.followThreadPaneDrag() }
         })
         // Apply the default only once, after the final window geometry and
         // initial layout. Earlier sizing would reset it to the 200-point minimum.
@@ -1109,7 +1182,7 @@ import NevermoreCore
         cancelPromisedFiles(); navigationGeneration += 1
         let navigationID = navigationGeneration
         if record { pendingRestoration = nil; captureNavigation(); navigation.visit(ConversationLocation(channelID: channel.id, anchorMessageID: anchor, threadParentChannelID: channel.raw["parent_channel_id"].string)) }
-        threadContextTask?.cancel(); threadRoot = nil; codeCommands.removeAll(); expandedCode.removeAll()
+        threadContextTask?.cancel(); threadRoot = nil; threadNewestPageLoaded = false; codeCommands.removeAll(); expandedCode.removeAll()
         restoreInspectorTask?.cancel(); closeThreadInspector(); closeFileInspector(); mentionPopover.reset(); shortcutPopover.reset(); loadTask?.cancel(); renderTask?.cancel(); self.channel = channel; refreshSidebarAvatars(); historyUpperID = nil; requestedAnchor = anchor; requestedPlacement = anchor == nil ? nil : .inView
         if let session {
             if session.sharedTextStorage[channel.id] == nil { session.sharedTextStorage[channel.id] = NSTextStorage() }
@@ -1128,7 +1201,7 @@ import NevermoreCore
         loadThreadContext()
         // The answer scrolls to the opened message only while it is still
         // what the window shows: a send or Jump to Latest may have left it.
-        loadTask = Task { [weak self] in do { try await session.load(channelID: channel.id, anchor: anchor); guard !Task.isCancelled, self?.navigationGeneration == navigationID, self?.isCurrent(session, channelID: channel.id) == true else { return }; await self?.renderTask?.value; guard !Task.isCancelled, self?.navigationGeneration == navigationID else { return }; if let anchor, self?.requestedAnchor == anchor { self?.scrollTo(anchor) } } catch { if error is CancellationError || Task.isCancelled { return }; if self?.channel?.id == channel.id { self?.status.stringValue = error.localizedDescription } } }
+        loadTask = Task { [weak self] in do { let published = try await session.load(channelID: channel.id, anchor: anchor); guard !Task.isCancelled, self?.navigationGeneration == navigationID, self?.isCurrent(session, channelID: channel.id) == true else { return }; if published, anchor == nil, channel.raw["is_thread"].bool { self?.threadNewestPageLoaded = true; self?.render() }; await self?.renderTask?.value; guard !Task.isCancelled, self?.navigationGeneration == navigationID else { return }; if let anchor, self?.requestedAnchor == anchor { self?.scrollTo(anchor) } } catch { if error is CancellationError || Task.isCancelled { return }; if self?.channel?.id == channel.id { self?.status.stringValue = error.localizedDescription } } }
     }
     /// Leaves the open conversation for Home. Drafts are saved as they are
     /// typed, so leaving loses nothing; Back returns to the conversation.
@@ -1156,7 +1229,7 @@ import NevermoreCore
         transcriptAccessibility.clear()
         inlineComposer.load(nil)
         cancelPromisedFiles(); navigationGeneration += 1
-        threadContextTask?.cancel(); threadRoot = nil; codeCommands.removeAll(); expandedCode.removeAll()
+        threadContextTask?.cancel(); threadRoot = nil; threadNewestPageLoaded = false; codeCommands.removeAll(); expandedCode.removeAll()
         memberRoster?.cancel(); memberRoster = nil
         restoreInspectorTask?.cancel(); restoreLocationTask?.cancel(); closeThreadInspector(); mentionPopover.reset(); shortcutPopover.reset(); loadTask?.cancel(); renderTask?.cancel()
         hideHoverBar(); transcript.highlightRect = nil; transcript.caretMessageLocation = nil; autoEarlierFirstID = nil
@@ -1321,9 +1394,6 @@ import NevermoreCore
                 let output = NSMutableAttributedString(string: ""); self.messageRanges = []
                 let storedSize = UserDefaults.standard.double(forKey: "fontSize")
                 let size = CGFloat(storedSize.isFinite && storedSize > 0 ? min(30, max(11, storedSize)) : 14)
-                var commands: [URL: CodeCommand] = [:]
-                var visibleCode = Set<String>()
-                var youtubeLocation: Int?
                 let firstUnread = self.readPosition.firstUnreadID(in: messages, currentUser: session.account.user)
                 let metrics = TranscriptMetrics(size: size, compact: UserDefaults.standard.bool(forKey: "compactMessages"))
                 // New metrics and new text both move the lines; the pane is
@@ -1332,8 +1402,6 @@ import NevermoreCore
                 defer { self.isUpdatingTranscript = false }
                 // Before the text arrives, so the container is laid out once.
                 self.transcript.metrics = metrics
-                // Grouping is decided up front: each separator's height
-                // depends on whether the next message continues the group.
                 // Accepted, unacknowledged sends are laid out as the messages
                 // they will become, so acknowledgement moves nothing. They
                 // stay out of `self.messages` and `messageRanges`: commands
@@ -1347,147 +1415,37 @@ import NevermoreCore
                 // pass actually draws, so an outbox id never promises a row
                 // that is not on screen.
                 let pendingSends = Dictionary(uniqueKeysWithValues: renderedOperations.map { ("outbox-\($0.id.uuidString)", $0) })
+                // Before pending sends join the rows: a first reply still on
+                // its way must not hide the thread's root.
+                let startsAtOldestCached = messages.first?.id == authorizedMessages.first?.id
                 if rendersPendingSends {
                     messages.append(contentsOf: renderedOperations.map { session.pendingMessage(for: $0) })
                 }
-                var inkPending: [InkController.Pending] = []
-                var inkBodies: [String: NSRange] = [:]
-                let calendar = session.displayCalendar
-                let dates = messages.map { session.messageDate($0.creation) }
-                var dayBreaks: [Bool] = [], continues: [Bool] = []
-                var lastDate: Date?
-                for (index, message) in messages.enumerated() {
-                    let dayBreak = TranscriptGrouping.startsNewDay(dates[index], after: lastDate, calendar: calendar)
-                    dayBreaks.append(dayBreak)
-                    let previous = index > 0 ? TranscriptGrouping.Entry(messages[index - 1], date: dates[index - 1]) : nil
-                    continues.append(!dayBreak && message.id != firstUnread && TranscriptGrouping.continues(TranscriptGrouping.Entry(message, date: dates[index]), after: previous, calendar: calendar))
-                    if let date = dates[index] { lastDate = date }
-                }
-                var authors = Set<String>()
                 // The channel list carries the pins; the window's copy may predate a refresh.
-                let pinnedIDs = self.pinnedMessageIDs(in: channel.id) ?? []
-                for (index, message) in messages.enumerated() {
-                    if dayBreaks[index], let date = dates[index] { output.append(TranscriptStyle.dayDivider(session.dayLabel(for: date), metrics: metrics)) }
-                    if message.id == firstUnread { output.append(TranscriptStyle.unreadDivider(metrics: metrics)) }
-                    let start = output.length
-                    let time = session.displayTime(message.creation)
-                    if message.messageType == "System" {
-                        // Events read as one quiet line; markup adds nothing.
-                        let text: String
-                        if !message.html.isEmpty, case .parsed(let doc) = session.messageDocument(for: message) { text = RichTextCodec.plainText(doc) }
-                        else { text = message.raw["content"].string ?? "" }
-                        let line = text.split(whereSeparator: \.isNewline).joined(separator: " ")
-                        output.append(TranscriptStyle.systemEvent(String(line.prefix(4096)), time: time, fullTime: session.displayTimestamp(message.creation), metrics: metrics))
-                        // Consecutive events ("created", "added") stay together.
-                        let next = index + 1
-                        let nextIsEvent = next < messages.count && messages[next].messageType == "System" && !dayBreaks[next] && messages[next].id != firstUnread
-                        output.append(TranscriptStyle.separator(metrics: metrics, nextContinuesGroup: nextIsEvent)); self.messageRanges.append((NSRange(location: start, length: output.length - start), message))
-                        continue
-                    }
-                    if !continues[index] {
-                        if !metrics.compact { authors.insert(message.authorID) }
-                        let avatar = metrics.compact ? nil : TranscriptAvatar(userID: message.authorID, name: session.authorName(message))
-                        output.append(TranscriptStyle.header(name: session.authorName(message), authorID: message.authorID, time: time, fullTime: session.displayTimestamp(message.creation), avatar: avatar, metrics: metrics))
-                    }
-                    let bodyStart = output.length
-                    if message.raw["is_reply"].bool {
-                        let target = message.raw["linked_message"].string
-                        let quoted = target.flatMap { id in messages.first { $0.id == id } }
-                        // An answered message outside the loaded window still
-                        // names its author; a click loads it.
-                        let author = quoted.map { (session.authorName($0), $0.authorID) }
-                            ?? TranscriptStyle.repliedAuthorID(message.raw["replied_message_details"]).map { (session.userNames[$0] ?? $0, $0) }
-                        output.append(TranscriptStyle.replyQuote(author: author, preview: quoted.map(self.replyPreview) ?? "", target: target, metrics: metrics))
-                    }
-                    let inkStart = output.length
-                    let pendingSend = pendingSends[message.id]
-                    if !message.html.isEmpty, case .parsed(let doc) = session.messageDocument(for: message) { let presented = CodePresentation.render(doc, message: message, fontSize: size, expanded: self.expandedCode, parentChannelID: channel.raw["parent_channel_id"].string)
-                        output.append(InlineImagePresentation.embed(presented.text, session: session)); commands.merge(presented.commands) { _, new in new }; visibleCode.formUnion(presented.references.map(\.key))
-                        // A GIF message is read only by nature, so it needs no note.
-                        if !doc.canEdit, GIFMessage.source(in: doc) == nil { output.append(NSAttributedString(string: "\nNative formatting fallback · edit in Raven", attributes: [.font: TranscriptStyle.secondaryFont(metrics), .foregroundColor: NSColor.themeSecondaryText])) } }
-                    else if !message.html.isEmpty { output.append(NSAttributedString(string: "[Message cannot be safely rendered · open Raven for the full content]", attributes: [.font: ThemeFonts.readingBody(ofSize: size), .foregroundColor: NSColor.themeText])) }
-                    else if message.messageType == "Poll" { output.append(NSAttributedString(string: "Poll: \(message.raw["content"].string ?? "Choose View / Vote in Poll from Conversation.")", attributes: [.font: ThemeFonts.readingBody(ofSize: size), .foregroundColor: NSColor.themeText])) }
-                    else if message.messageType != "File" && message.messageType != "Image" { output.append(NSAttributedString(string: message.raw["content"].string.map { String($0.prefix(4096)) } ?? "[\(message.messageType) message — open in Raven for details]", attributes: [.font: ThemeFonts.readingBody(ofSize: size), .foregroundColor: NSColor.themeText])) }
-                    // Raven keeps edits visible: a small "(edited)" follows the text.
-                    if message.raw["is_edited"].bool, pendingSend == nil, output.length > inkStart {
-                        output.append(TranscriptStyle.editedMark(afterLineBreak: (output.string as NSString).character(at: output.length - 1) == 10, metrics: metrics))
-                    }
-                    if pendingSend == nil, let marks = TranscriptStyle.stateMarks(pinned: pinnedIDs.contains(message.id), saved: MessageMarks.isSaved(message, by: session.account.user), afterLineBreak: output.length == inkStart || (output.string as NSString).character(at: output.length - 1) == 10, metrics: metrics) {
-                        output.append(marks)
-                    }
-                    // One preview, for the message's first link, as Raven's web
-                    // client shows it; none when the sender hid it.
-                    if pendingSend == nil, !message.html.isEmpty, case .parsed(let document) = session.messageDocument(for: message),
-                       let raw = SentLinkPreviewPresentation.previewedLink(of: message, in: document) {
-                        session.sentLinkPreviews.request(raw, session: session)
-                        let video = InlineYouTubePlayer.Source(messageID: message.id, raw: raw)
-                        let expanded = video != nil && video == self.inlineYouTube.source
-                        if !expanded, let preview = session.sentLinkPreviews.preview(for: raw) {
-                            output.append(TranscriptMedia.linkCard(preview, image: session.sentLinkPreviews.image(for: raw), imageFailed: session.sentLinkPreviews.imageFailed(raw), metrics: metrics, afterText: output.length > bodyStart))
-                        }
-                        if let video {
-                            output.append(TranscriptMedia.youtubeControls(video, expanded: expanded, metrics: metrics))
-                            if expanded {
-                                output.append(TranscriptMedia.youtubeSpace())
-                                youtubeLocation = output.length - 1
-                            }
-                        }
-                    }
-                    let attachmentLink = TranscriptStyle.attachmentLink(for: message.id)
-                    // Media takes a line of its own: below a caption, or at the
-                    // start of a message without one.
-                    func continuesLine() -> Bool { output.length > bodyStart && (output.string as NSString).character(at: output.length - 1) != 10 }
-                    if let filename = TranscriptMedia.filename(of: message) {
-                        if message.messageType == "Image" {
-                            // The picture, or until it loads a box of its size;
-                            // the file name is in its tooltip and copies.
-                            let image = session.thumbnails[message.id]
-                            // A GIF plays over its first frame while it is in view.
-                            let animatedKey = AnimatedImageKey.message(message.id)
-                            let animated = image != nil && (session.animatedSources[animatedKey] != nil || session.animatedImages.contains(animatedKey))
-                            output.append(TranscriptMedia.picture(image, size: session.pictureBox(for: message), filename: filename, link: attachmentLink, animatedKey: animated ? animatedKey : nil, newLine: continuesLine(), afterText: output.length > bodyStart))
-                        } else {
-                            let detail = AttachmentDetails.summary(filename: filename, byteCount: message.raw["file_size"].nonnegativeCount)
-                            output.append(TranscriptMedia.fileCard(filename: filename, detail: detail, link: attachmentLink, metrics: metrics, newLine: continuesLine(), afterText: output.length > bodyStart))
-                        }
-                    }
-                    if let doctype = message.raw["link_doctype"].string, !doctype.isEmpty {
-                        let documentID = message.raw["link_document"].string ?? ""
-                        let title = documentID.isEmpty ? doctype : "\(doctype) · \(documentID)"
-                        output.append(NSAttributedString(
-                            string: "\nLinked document: \(title)",
-                            attributes: [.font: TranscriptStyle.secondaryFont(metrics), .foregroundColor: NSColor.themeSecondaryText]))
-                    }
-                    // Staged files show as the cards they will be, without a link:
-                    // there is nothing on the server to open yet.
-                    for attachment in pendingSend?.attachments ?? [] {
-                        let detail = AttachmentDetails.summary(filename: attachment.filename, byteCount: TranscriptMedia.stagedByteCount(attachment))
-                        output.append(TranscriptMedia.fileCard(filename: attachment.filename, detail: detail, link: nil, metrics: metrics, newLine: continuesLine(), afterText: output.length > bodyStart))
-                    }
-                    if metrics.bodyLineSpacing > 0, output.length > bodyStart { TranscriptStyle.addLineSpacing(metrics.bodyLineSpacing, to: output, in: NSRange(location: bodyStart, length: output.length - bodyStart)) }
-                    let inkBody = NSRange(location: inkStart, length: output.length - inkStart)
-                    inkBodies[message.id] = inkBody
-                    if let pendingSend {
-                        inkPending.append(.init(operation: pendingSend, body: inkBody))
-                        // Said in words too: color and the drop are not the only signals.
-                        if InkWetness(pendingSend.state) != .flowing { output.append(TranscriptStyle.pendingStatus(state: pendingSend.state.localizedLabel(), error: pendingSend.error, metrics: metrics)) }
-                    }
-                    let reactions = message.raw["message_reactions"].nested
-                    if let chips = ReactionChip.chips(reactions, currentUser: session.account.user) { output.append(TranscriptStyle.reactions(chips, metrics: metrics)) }
-                    else if reactions != .null && reactions != .object([:]) && reactions != .array([]) { output.append(NSAttributedString(string: "\nReactions: \(self.summary(reactions))", attributes: [.font: TranscriptStyle.secondaryFont(metrics), .foregroundColor: NSColor.themeSecondaryText])) }
-                    // The time attaches to the first body character; a
-                    // continued message with no body has nothing to mark.
-                    if continues[index], output.length > bodyStart { output.addAttribute(.nevermoreGutterTime, value: session.compactTime(message.creation), range: NSRange(location: bodyStart, length: 1)) }
-                    // A thread root says so, as in Raven's web client, after the
-                    // gutter time so a pill is never taken for a body. Inside a
-                    // thread there is no nested thread to open.
-                    if pendingSend == nil, channel.raw["is_thread"].bool != true, message.raw["is_thread"].bool || session.knownThreads.contains(message.id),
-                       let link = TranscriptStyle.threadLink(for: message.id) {
-                        output.append(TranscriptMedia.threadPill(link: link, metrics: metrics, afterText: output.length > bodyStart))
-                    }
-                    output.append(TranscriptStyle.separator(metrics: metrics, nextContinuesGroup: index + 1 < messages.count && continues[index + 1]))
-                    if pendingSend == nil { self.messageRanges.append((NSRange(location: start, length: output.length - start), message)) }
+                var context = TranscriptRenderer.Context()
+                context.parentChannelID = channel.raw["parent_channel_id"].string
+                context.showsThreadPills = channel.raw["is_thread"].bool != true
+                context.openThreadID = self.threadInspector?.isDetached == false ? self.threadInspector?.rootMessage.id : nil
+                context.firstUnreadID = firstUnread
+                context.pinnedIDs = self.pinnedMessageIDs(in: channel.id) ?? []
+                context.expandedCode = self.expandedCode
+                context.playingYouTube = self.inlineYouTube.source
+                context.pendingSends = pendingSends
+                // A thread window shows its root above the oldest cached
+                // reply, as the pane does. Once the newest replies arrived,
+                // less than a page of history is the whole thread. Otherwise
+                // the cache may hold only a part of it, so the divider takes
+                // the server's count.
+                if let root = self.threadRoot, channel.raw["is_thread"].bool, startsAtOldestCached {
+                    let counted = ThreadInspector.replyCount(in: authorizedMessages)
+                    let known = session.threadSummaries.summary(for: channel.id)?.replyCount
+                    let whole = self.threadNewestPageLoaded && authorizedMessages.count < AccountSession.historyPageSize
+                    let divider = ThreadInspector.dividerTitle(counted: counted, known: known, complete: whole)
+                    context.lead = TranscriptRenderer.Lead(message: root, divider: divider, selectable: false)
                 }
+                let rendered = TranscriptRenderer.render(messages, session: session, metrics: metrics, context: context)
+                output.append(rendered.text); self.messageRanges = rendered.ranges
+                let (commands, visibleCode, youtubeLocation, inkPending, inkBodies, authors) = (rendered.commands, rendered.visibleCode, rendered.youtubeLocation, rendered.inkPending, rendered.inkBodies, rendered.authors)
                 session.loadAvatars(authors)
                 self.codeCommands = commands; self.expandedCode.formIntersection(visibleCode)
                 self.restoringTranscriptSelection = true
@@ -1614,6 +1572,8 @@ import NevermoreCore
         // Preview pictures load in any window that shows them, as they did
         // when every card fetched its own.
         if let session { for entry in inView { session.sentLinkPreviews.loadImage(for: entry.1, session: session) } }
+        // Reply counts load for the thread roots on screen, in any window.
+        session?.requestThreadSummaries(for: inView.map(\.1))
         guard NSApp.isActive, window?.isKeyWindow == true, let session, let channel else { return }
         // `visible` is `readableTranscriptRect`: only the band between the
         // toolbar and the floating composer. The one scan above feeds preview
@@ -1651,12 +1611,14 @@ import NevermoreCore
             } catch { /* An offline/denied inspector restoration never replaces the main conversation. */ }
         }
     }
-    func showThreadInspector(root: RavenMessage) {
+    /// Opens `root`'s thread beside the conversation. `focusReply` puts the
+    /// caret in its reply field, as opening a thread by hand does.
+    func showThreadInspector(root: RavenMessage, focusReply: Bool = false) {
         guard let session, !session.stopped, !session.revokedChannels.contains(root.channelID) else { return }
         if (window?.frame.width ?? 0) < ThreadInspector.minimumWindowWidth {
             // A deliberate request in a narrow window keeps the documented
             // separate-window route. Resizing itself never opens that window.
-            app.open(session: session, channel: threadChannel(forRoot: root))
+            app.open(session: session, channel: session.localThreadChannel(root: root))
             return
         }
         closeThreadInspector(); closeFileInspector()
@@ -1664,15 +1626,21 @@ import NevermoreCore
         inspector.onInvalidated = { [weak self] in self?.closeThreadInspector() }
         threadInspector = inspector
         let item = NSSplitViewItem(inspectorWithViewController: inspector)
-        item.minimumThickness = 280; item.maximumThickness = 520; item.canCollapse = false
-        // Opens at 320 pt; below the divider-drag priority so it stays resizable.
-        let width = inspector.view.widthAnchor.constraint(equalToConstant: 320); width.priority = NSLayoutConstraint.Priority(500); width.isActive = true
-        inspectorSplitItem = item; inspectorCollapsedByWidth = false
+        item.minimumThickness = ThreadPaneWidth.range.lowerBound; item.maximumThickness = ThreadPaneWidth.range.upperBound; item.canCollapse = false
+        item.holdingPriority = ThreadPaneWidth.holdingPriority
+        // Opens at the width the reader last gave a thread pane, and stays
+        // resizable; ThreadPaneWidth explains the priorities.
+        let width = inspector.view.widthAnchor.constraint(equalToConstant: ThreadPaneWidth.preferred); width.priority = ThreadPaneWidth.priority; width.isActive = true
+        inspectorSplitItem = item; threadPaneWidth = width; inspectorCollapsedByWidth = false
         syncInspectorItems()
-        updateThreadInspectorHiddenAffordance()
         inspector.start()
+        if focusReply { window?.makeFirstResponder(inspector.replyField.textView) }
+        // The root's pill shows that its thread is open.
+        render()
     }
     func closeThreadInspector() {
+        let hadFocus = threadInspector?.holdsFocus == true
+        let wasOpen = threadInspector != nil
         if let inspector = threadInspector {
             inspector.onInvalidated = nil
             inspector.detach()
@@ -1680,18 +1648,22 @@ import NevermoreCore
         if let item = inspectorSplitItem, splitController.splitViewItems.contains(item) {
             splitController.removeSplitViewItem(item)
         }
-        inspectorSplitItem = nil; threadInspector = nil
+        inspectorSplitItem = nil; threadInspector = nil; threadPaneWidth = nil
         inspectorCollapsedByWidth = false
         updateThreadInspectorHiddenAffordance()
+        // Typing goes back to the conversation instead of nowhere.
+        if hadFocus, !isClosed { focusComposer() }
+        if wasOpen, !isClosed { render() }
     }
     /// Hides the open inspector while the window is too narrow. The pane and
     /// everything it preserves come back in `restoreThreadInspectorAfterWidening`.
     func collapseThreadInspectorForNarrowWindow() {
         guard !inspectorCollapsedByWidth, threadInspector?.isDetached == false,
               (window?.frame.width ?? 0) < ThreadInspector.minimumWindowWidth else { return }
+        let hadFocus = threadInspector?.holdsFocus == true
         inspectorCollapsedByWidth = true
         syncInspectorItems()
-        updateThreadInspectorHiddenAffordance()
+        if hadFocus { focusComposer() }
     }
     /// Restores an inspector the window temporarily hid, with its root and
     /// scroll position untouched.
@@ -1699,7 +1671,6 @@ import NevermoreCore
         guard inspectorCollapsedByWidth, threadInspector != nil else { return }
         inspectorCollapsedByWidth = false
         syncInspectorItems()
-        updateThreadInspectorHiddenAffordance()
     }
     /// Puts the thread and File panes in the split view as their state
     /// asks. The File panel covers an open thread, and a narrow window
@@ -1712,14 +1683,71 @@ import NevermoreCore
         // Remove before adding, so the window never holds both panes.
         for case let (item?, shown) in wanted where !shown && splitController.splitViewItems.contains(item) { splitController.removeSplitViewItem(item) }
         for case let (item?, shown) in wanted where shown && !splitController.splitViewItems.contains(item) { splitController.addSplitViewItem(item) }
+        updateThreadInspectorHiddenAffordance()
+    }
+    /// The split view's columns for the shown thread pane and for the
+    /// conversation beside it, or nil while no thread pane is shown.
+    private func shownThreadPane() -> (pane: NSView, conversation: NSView)? {
+        guard let item = inspectorSplitItem, let index = splitController.splitViewItems.firstIndex(of: item), index > 0 else { return nil }
+        let arranged = splitController.splitView.arrangedSubviews
+        guard arranged.count == splitController.splitViewItems.count else { return nil }
+        return (arranged[index], arranged[index - 1])
+    }
+    /// Follows a drag of the thread pane's divider, so the pane keeps the
+    /// width it is dragged to when AppKit ends the drag. It measures the
+    /// split view's column: when the split view reports a resize, the pane's
+    /// own view inside the column is not laid out yet. Outside a drag the
+    /// layout passes through in-between widths, during a window resize or
+    /// while a pane is added, which are no width the reader chose.
+    private func followThreadPaneDrag() {
+        guard isDraggingThreadPane, let wanted = threadPaneWidth, let width = shownThreadPane()?.pane.frame.width else { return }
+        wanted.constant = width
+    }
+    /// Called for each mouse press in the window. A press on the thread
+    /// pane's divider starts AppKit's divider drag. Returns whether it does;
+    /// `endThreadPaneDrag` ends the drag when the button goes up.
+    func beginThreadPaneDrag(with event: NSEvent) -> Bool {
+        guard let shown = shownThreadPane(), let content = window?.contentView else { return false }
+        let split = splitController.splitView
+        let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+        // AppKit answers a hit on a divider with the split view itself. The
+        // pane's divider is the only one right of the conversation's middle.
+        guard content.hitTest(point) === split, split.convert(event.locationInWindow, from: nil).x > shown.conversation.frame.midX else { return false }
+        // The pane may grow only into the conversation's width. AppKit drags
+        // a divider above the sidebar's holding priority, so it would narrow
+        // the sidebar once the conversation is at its minimum, and the
+        // sidebar would keep that width after the drag. The hold is on the
+        // sidebar's column, which the drag moves; AppKit insets the
+        // sidebar's own view in it.
+        guard let sidebarIndex = splitController.splitViewItems.firstIndex(of: sidebarSplitItem) else { return false }
+        let sidebar = split.arrangedSubviews[sidebarIndex]
+        let held = sidebar.widthAnchor.constraint(equalToConstant: sidebar.frame.width)
+        held.priority = ThreadPaneWidth.sidebarDuringDragPriority
+        held.isActive = !sidebarSplitItem.isCollapsed
+        sidebarHeldForThreadPaneDrag = held
+        return true
+    }
+    /// Ends a drag `beginThreadPaneDrag` began, if one is under way: the
+    /// width the pane was dragged to becomes the next thread's.
+    func endThreadPaneDrag() {
+        guard let held = sidebarHeldForThreadPaneDrag else { return }
+        held.isActive = false
+        sidebarHeldForThreadPaneDrag = nil
+        if let width = threadPaneWidth?.constant, width != ThreadPaneWidth.preferred { ThreadPaneWidth.preferred = width }
     }
     /// Keeps the narrow-window affordance and the key view loop in step with
-    /// whether the hidden thread is still reachable.
+    /// the thread: Tab goes from the transcript through a shown thread pane
+    /// (its header, replies and reply field) to the composer, or to the
+    /// affordance while a narrow window hides the pane.
     private func updateThreadInspectorHiddenAffordance() {
         let hidden = inspectorCollapsedByWidth && threadInspector?.isDetached == false
         threadInspectorHiddenButton.isHidden = !hidden
-        transcript.nextKeyView = hidden ? threadInspectorHiddenButton : attachButton
         threadInspectorHiddenButton.nextKeyView = attachButton
+        if hidden { transcript.nextKeyView = threadInspectorHiddenButton }
+        else if let pane = threadInspector, !pane.isDetached, fileInspector == nil, pane.isViewLoaded {
+            transcript.nextKeyView = pane.firstKeyView
+            pane.lastKeyView.nextKeyView = attachButton
+        } else { transcript.nextKeyView = attachButton }
     }
     func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
         guard client is NSSearchField else { return nil }
@@ -1751,17 +1779,12 @@ import NevermoreCore
         if threadInspector != nil { closeThreadInspector() } else { openThread(sender) }
     }
 
-    /// The local shape of a thread channel. An inspector has already attached
-    /// its room, so opening it elsewhere needs no further server round trip.
-    private func threadChannel(forRoot root: RavenMessage) -> RavenChannel {
-        RavenChannel(raw: .object(["name": .string(root.id), "channel_name": .string("Thread · \(root.owner)"), "is_thread": .bool(true), "parent_channel_id": .string(root.channelID)]))
-    }
     /// Opens the open thread in its own window. This is the keyboard
     /// affordance used while a narrow window has hidden the inline pane.
     @objc func openThreadInspectorInWindow(_ sender: Any?) {
         guard let session, let inspector = threadInspector else { return }
         guard inspector.hasAccess else { closeThreadInspector(); return }
-        app.open(session: session, channel: threadChannel(forRoot: inspector.rootMessage))
+        app.open(session: session, channel: session.localThreadChannel(root: inspector.rootMessage))
     }
     /// A click on a reply's quote goes to the message it answers: in place
     /// when it is loaded, otherwise with the messages around it, the way a
@@ -1784,7 +1807,9 @@ import NevermoreCore
             var root = cached?.first { $0.id == channel.id }
             if root == nil && !session.demo, let raw = try? await session.client.resource("Raven Message", name: channel.id, values: nil) { root = RavenMessage(raw: raw) }
             guard let self, !Task.isCancelled, self.navigationGeneration == generation, self.isCurrent(session, channelID: channel.id), !session.revokedChannels.contains(parentID), root?.channelID == parentID else { return }
-            self.threadRoot = root; self.updateContext()
+            self.threadRoot = root; self.updateContext(); self.render()
+            // Its reply count, for the divider under it.
+            if let root { session.requestThreadSummaries(for: [root]) }
         }
     }
     @objc func showInParentChannel(_ sender: Any?) {
@@ -1961,6 +1986,7 @@ import NevermoreCore
         gifButton.isEnabled = composer.isEditable && gifSelectionTask == nil
         inlineComposer.configureSource()
         if !composer.isEditable { mentionPopover.close(); shortcutPopover.close() }
+        threadInspector?.replyField.updateAvailability()
     }
     func updateContext() {
         updateStatusAnnouncements()
@@ -2015,7 +2041,7 @@ import NevermoreCore
             guard !session.revokedChannels.contains(channel.id), channel.raw["parent_channel_id"].string.map(session.revokedChannels.contains) != true else { status.stringValue = "Access changed. Your draft is preserved."; return }
             if submitShortcut() { return }
             guard !session.pendingFileReceipts.values.contains(channel.id) else { status.stringValue = "Files are still being received. Wait, or choose File → Cancel Receiving Files."; return }
-            guard !app.windows.contains(where: { $0.session === session && $0.channel?.id == channel.id && $0.activeComposer.hasMarkedText() }) else { status.stringValue = "Finish text composition in the other window before sending."; return }
+            guard !app.draftEditors(session: session, channelID: channel.id).contains(where: { $0.composer.hasMarkedText() }) else { status.stringValue = "Finish text composition in the other window before sending."; return }
             // A shortcut the last key completed is formatted first, so the
             // message is what the composer shows right after.
             if inlineComposer.mode == .visual { composer.flushPendingShortcut() }
@@ -2038,7 +2064,7 @@ import NevermoreCore
                 }
             }
             let editTarget = editing
-            let pendingSaves = app.windows.filter { $0.session === session && $0.channel?.id == channel.id }.compactMap(\.saveTask)
+            let pendingSaves = app.draftEditors(session: session, channelID: channel.id).compactMap(\.saveTask)
             if editing == nil { session.preparingChannels.insert(channel.id) }
             let silent = sendSilently
             sendButton.isEnabled = false; isAcceptingSend = true; mentionPopover.close(); session.notify(); updateComposerAvailability()
@@ -2097,11 +2123,7 @@ import NevermoreCore
         return preview.isEmpty ? name : "\(name): \(preview)"
     }
     /// One line of a message's text, spoilers masked, for reply quotes.
-    func replyPreview(_ message: RavenMessage) -> String {
-        let plain: String
-        if let session, case .parsed(let document) = session.messageDocument(for: message) { plain = RichTextCodec.plainText(document) } else { plain = "" }
-        return String(plain.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ").prefix(120))
-    }
+    func replyPreview(_ message: RavenMessage) -> String { session?.replyPreview(message) ?? "" }
     /// A sheet on this window, like Mail's attach panel, so other windows
     /// stay usable; the composer state is checked again when it closes.
     @objc func attachFiles(_ sender: Any?) {
@@ -2152,8 +2174,18 @@ import NevermoreCore
     /// shows the previous conversation, which navigation keeps on screen
     /// until the first render: its rows are not this conversation's.
     var selectedMessage: RavenMessage? {
+        if let forwardedMessage { return forwardedMessage }
         guard rangesShowCurrentConversation else { return nil }
         return messageRanges.first { NSLocationInRange(transcript.selectedRange().location, $0.0) }?.1
+    }
+    /// Runs `body` with `message` as the selected message: the thread pane
+    /// hands Message commands that need nothing of the pane to this window
+    /// this way, for the reply under the pane's caret.
+    func forwarding<T>(_ message: RavenMessage, _ body: () -> T) -> T {
+        let previous = forwardedMessage
+        forwardedMessage = message
+        defer { forwardedMessage = previous }
+        return body()
     }
     /// Whether the rendered message ranges belong to the open conversation.
     private var rangesShowCurrentConversation: Bool {
@@ -2191,10 +2223,10 @@ import NevermoreCore
             guard self.isCurrent(session, channelID: message.channelID), !session.deletedIDs.contains(message.id),
                   !ChannelPolicy.isRevoked(channelID: message.channelID, revoked: session.revokedChannels, threadParents: session.threadParents),
                   self.channel?.raw["parent_channel_id"].string.map(session.revokedChannels.contains) != true else { return }
-            self.showThreadInspector(root: message)
+            self.showThreadInspector(root: message, focusReply: true)
         }
     }
-    /// A click on a thread root's View Thread pill. The click does not move
+    /// A click on a thread root's pill. The click does not move
     /// the caret, so the message comes along in the link; the caret moves
     /// to it first, so the thread opened and the Message menu agree.
     func openThread(from message: RavenMessage) {
@@ -2426,7 +2458,9 @@ import NevermoreCore
     /// Quick Look (`save` false) or Save As for a message's file: the given
     /// message, else the selected one, else the File panel's. A file the
     /// File panel already holds is not downloaded again.
-    func fetchAttachment(save: Bool, message: RavenMessage? = nil) {
+    /// `allowsFilePanel` false keeps Save As out of the File panel, which
+    /// would cover the thread pane the file was chosen in.
+    func fetchAttachment(save: Bool, message: RavenMessage? = nil, allowsFilePanel: Bool = true) {
         guard let session else { return }
         let target = message ?? selectedMessage.flatMap { Self.hasFile($0) ? $0 : nil }
         if let inspector = fileInspector, let attachment = inspector.attachment, target == nil || target?.id == inspector.source.messageID {
@@ -2437,7 +2471,7 @@ import NevermoreCore
             return
         }
         guard let message = target, Self.hasFile(message) else { return }
-        if save, (window?.frame.width ?? 0) >= FileInspector.minimumWindowWidth { showFileInspector(for: message, thenSave: true); return }
+        if save, allowsFilePanel, (window?.frame.width ?? 0) >= FileInspector.minimumWindowWidth { showFileInspector(for: message, thenSave: true); return }
         downloadAttachment(of: message, session: session) { [weak self] file, link in
             guard let self else { return }
             if save { self.saveWithoutPanel(file, channelID: message.channelID, session: session) }
@@ -2646,7 +2680,14 @@ import NevermoreCore
         if menuItem.action == #selector(CollectionWindow.markSelectedRead) { return false }
         return true
     }
-    func isCurrent(_ expected: AccountSession, channelID: String? = nil) -> Bool { !isClosed && session === expected && !expected.stopped && (channelID == nil || channel?.id == channelID) }
+    /// Whether this window still shows `channelID` (any conversation when
+    /// nil) for the account an in-flight action started for. The thread
+    /// open beside the conversation counts: its replies are on screen too.
+    func isCurrent(_ expected: AccountSession, channelID: String? = nil) -> Bool {
+        guard !isClosed, session === expected, !expected.stopped else { return false }
+        guard let channelID else { return true }
+        return channel?.id == channelID || (threadInspector.map { !$0.isDetached && $0.rootMessage.id == channelID } ?? false)
+    }
     /// Whether this window still shows the account an in-flight action started
     /// for. Navigation to another conversation of the same account is current;
     /// a switch to another account is not, and must not receive its feedback.
@@ -2657,5 +2698,7 @@ import NevermoreCore
     }
     func prompt(_ title: String, message: String? = nil, placeholder: String = "", value: String = "", confirm: String = "OK") async -> String? { await SheetPrompt.text(title, message: message, placeholder: placeholder, value: value, confirm: confirm, on: window) }
     func choose(_ title: String, message: String? = nil, items: [String], confirm: String = "Choose") async -> Int? { await SheetPrompt.choose(title, message: message, items: items, confirm: confirm, on: window) }
-    func summary(_ json: JSONValue) -> String { switch json { case .string(let s): return s; case .number(let n): return n.isFinite ? NSNumber(value: n).stringValue : "—"; case .bool(let b): return b ? "Yes" : "No"; case .array(let a): return a.prefix(20).map(summary).joined(separator: ", "); case .object(let o): return o.keys.sorted().prefix(15).map { "\($0): \(summary(o[$0]!))" }.joined(separator: " · "); case .null: return "" } }
+    func summary(_ json: JSONValue) -> String { Self.summary(of: json) }
+    /// A server value as one line of text, for values without a dedicated view.
+    nonisolated static func summary(of json: JSONValue) -> String { switch json { case .string(let s): return s; case .number(let n): return n.isFinite ? NSNumber(value: n).stringValue : "—"; case .bool(let b): return b ? "Yes" : "No"; case .array(let a): return a.prefix(20).map(summary(of:)).joined(separator: ", "); case .object(let o): return o.keys.sorted().prefix(15).map { "\($0): \(summary(of: o[$0]!))" }.joined(separator: " · "); case .null: return "" } }
 }

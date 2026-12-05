@@ -190,12 +190,12 @@ import RavenProtocol
         session.userNames[root.owner] = "Renamed Thread Author"
         inspector.render()
         await inspector.waitUntilLoaded(); settle()
-        let renamedHeader = inspector.context.attributedStringValue.string
+        let renamedHeader = inspector.messageRanges.first.map { (replies.string as NSString).substring(with: $0.0) } ?? ""
         session.userNames.removeValue(forKey: root.owner)
         inspector.render()
         await inspector.waitUntilLoaded(); settle()
         check("the thread root header follows a rename without reopening",
-              renamedHeader.hasPrefix("Renamed Thread Author") && !renamedHeader.hasPrefix(originalRootName))
+              renamedHeader.contains("Renamed Thread Author") && !renamedHeader.contains(originalRootName))
         // The inspector renders through the session's parsed-document cache:
         // a second render of the same replies parses nothing. The parse
         // counter exists in DEBUG builds only; a Release build says so.
@@ -213,10 +213,13 @@ import RavenProtocol
         check("a shorter window keeps the newest thread reply in view", showsNewestReply())
         // The inspector opens at a preferred width that a divider drag
         // overrides; changing that preference reshapes the pane the same way.
-        let inspectorWidth = replyClip.bounds.width
+        // The pane grows only into the conversation's spare width, so it
+        // starts at its narrowest here to leave room for growing.
         let preferredWidth = inspector.view.constraints.first { $0.firstItem === inspector.view && $0.firstAttribute == .width && $0.secondItem == nil && $0.relation == .equal }
-        let openingWidth = preferredWidth?.constant ?? 0
+        let openingWidth = ThreadPaneWidth.range.lowerBound
         func resizeInspector(by delta: CGFloat) { preferredWidth?.constant = openingWidth + delta; settle() }
+        resizeInspector(by: 0)
+        let inspectorWidth = replyClip.bounds.width
         resizeInspector(by: 120)
         check("a wider thread inspector keeps the newest thread reply in view", replyClip.bounds.width > inspectorWidth + 50 && showsNewestReply())
         replyClip.scroll(to: NSPoint(x: 0, y: replies.bounds.height / 3)); inspector.scroll.reflectScrolledClipView(replyClip)
@@ -256,7 +259,9 @@ import RavenProtocol
         check("the restored inspector keeps the same authorized root", inspector.rootMessage.id == root.id && session.interests[inspector.subscriptionID] == root.id)
         check("widening the window returns to the same thread reading position", abs(replyClip.bounds.minY - narrowedScroll) < 1)
         check("widening the window restores the inspector at its previous width", abs(replyClip.bounds.width - narrowedInspectorWidth) < 1)
-        check("restoring the inspector hides the narrow-window affordance", controller.threadInspectorHiddenButton.isHidden && controller.transcript.nextKeyView === controller.attachButton)
+        check("restoring the inspector hides the narrow-window affordance", controller.threadInspectorHiddenButton.isHidden && controller.transcript.nextKeyView === inspector.firstKeyView)
+        check("Tab goes from the transcript through the thread pane to the composer",
+              inspector.lastKeyView.nextKeyView === controller.attachButton && inspector.transcript.nextKeyView === inspector.replyField.attachButton && inspector.replyField.textView.nextKeyView === inspector.replyField.sendButton)
         check("widening the window creates no thread window", app.windows.count == windowsBeforeNarrowing)
         resize(width: 1000)
         check("a window at the minimum width keeps the inspector visible", controller.threadInspector === inspector && !controller.inspectorCollapsedByWidth && controller.threadInspectorHiddenButton.isHidden)
@@ -360,7 +365,7 @@ import RavenProtocol
         guard let paged = controller.threadInspector, paged.rootMessage.id == pagedRootID else { return checks + [("viewport fixture opens its paged thread inspector", false)] }
         await paged.waitUntilLoaded(); settle()
         let openedRows = paged.rows.count
-        InteractionSelfChecks.descendants(paged.view, of: NSButton.self).first { $0.title == "Load Earlier" }?.performClick(nil)
+        paged.loadEarlier()
         for _ in 0..<300 where paged.rows.first?.id != "viewport-paged-50" {
             try? await Task.sleep(for: .milliseconds(10))
             await paged.waitUntilLoaded()

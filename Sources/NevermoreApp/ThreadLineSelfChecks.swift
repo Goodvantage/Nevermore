@@ -2,7 +2,7 @@ import AppKit
 import NevermoreCore
 import RavenProtocol
 
-/// Hidden-window checks of the View Thread pill: it sits under a message
+/// Hidden-window checks of the thread pill: it sits under a message
 /// that started a thread and under no other, copies leave it out, and a
 /// click opens that thread beside the conversation. A disposable demo
 /// store; a thread root's channel is known locally, so nothing reaches a
@@ -49,10 +49,13 @@ import RavenProtocol
             return found
         }
         let root = pill(in: "thread-root")
-        checks.append(("a message that started a thread shows View Thread", root?.link == TranscriptStyle.threadLink(for: "thread-root")
-            && root?.cell.accessibilityLabel() == "View Thread" && root?.cell.accessibilityRole() == .link))
-        checks.append(("a thread started from this Mac shows View Thread before the server says so", pill(in: "thread-known") != nil))
-        checks.append(("a message without a thread shows no View Thread", controller.messageRanges.contains { $0.1.id == "thread-plain" } && pill(in: "thread-plain") == nil))
+        // The demo counts the replies a moment after the first render: the
+        // pill says Replies until then, and "Thread, <count>…" after.
+        let label = root?.cell.accessibilityLabel() ?? ""
+        checks.append(("a message that started a thread shows a thread pill", root?.link == TranscriptStyle.threadLink(for: "thread-root")
+            && label.hasPrefix("Thread, ") && root?.cell.accessibilityRole() == .link))
+        checks.append(("a thread started from this Mac shows a thread pill before the server says so", pill(in: "thread-known") != nil))
+        checks.append(("a message without a thread shows no thread pill", controller.messageRanges.contains { $0.1.id == "thread-plain" } && pill(in: "thread-plain") == nil))
 
         if let range = controller.messageRanges.first(where: { $0.1.id == "thread-root" })?.0 {
             let pasteboard = NSPasteboard(name: NSPasteboard.Name("NevermoreThreadLineCheck-\(UUID())"))
@@ -61,9 +64,9 @@ import RavenProtocol
             pasteboard.clearContents()
             _ = controller.transcript.writeSelection(to: pasteboard, type: .string)
             let copied = pasteboard.string(forType: .string) ?? ""
-            checks.append(("a copied thread root leaves View Thread out", copied.contains("Started a thread.") && !copied.contains("View Thread") && !copied.contains("\u{FFFC}")))
+            checks.append(("a copied thread root leaves its thread pill out", copied.contains("Started a thread.") && !copied.localizedCaseInsensitiveContains("replies") && !copied.contains("\u{FFFC}")))
         } else {
-            checks.append(("a copied thread root leaves View Thread out", false))
+            checks.append(("a copied thread root leaves its thread pill out", false))
         }
 
         // The caret is on another message when the pill is clicked.
@@ -71,11 +74,28 @@ import RavenProtocol
             controller.transcript.setSelectedRange(NSRange(location: plain.location, length: 0))
             _ = controller.textView(controller.transcript, clickedOnLink: link, at: root.index)
             for _ in 0..<100 where controller.threadInspector?.rootMessage.id != "thread-root" { try await Task.sleep(for: .milliseconds(20)) }
-            checks.append(("a click on View Thread opens that thread beside the conversation and selects its message",
+            checks.append(("a click on a thread pill opens that thread beside the conversation and selects its message",
                            controller.threadInspector?.rootMessage.id == "thread-root" && controller.selectedMessage?.id == "thread-root"))
         } else {
-            checks.append(("a click on View Thread opens that thread beside the conversation and selects its message", false))
+            checks.append(("a click on a thread pill opens that thread beside the conversation and selects its message", false))
         }
+
+        // Before its count arrives a pill names what it will count, and the
+        // count with its avatars does not make the pill taller, so the
+        // messages under it stay where they are.
+        func pillCell(_ summary: ThreadSummary?, avatars: [NSImage]) -> ThreadPillCell? {
+            guard let link = TranscriptStyle.threadLink(for: "thread-root") else { return nil }
+            let line = TranscriptMedia.threadPill(link: link, summary: summary, unread: nil, participantNames: [], avatars: avatars, isOpen: false, metrics: TranscriptMetrics(size: 14, compact: false), afterText: false)
+            var cell: ThreadPillCell?
+            line.enumerateAttribute(.attachment, in: NSRange(location: 0, length: line.length)) { value, _, stop in
+                if let found = (value as? NSTextAttachment)?.attachmentCell as? ThreadPillCell { cell = found; stop.pointee = true }
+            }
+            return cell
+        }
+        let waiting = pillCell(nil, avatars: [])
+        let counted = pillCell(ThreadSummary(replyCount: 5, participants: ["other-fixture@example.invalid"]), avatars: [RavenPortrait.image(named: "other-fixture@example.invalid")])
+        checks.append(("a pill whose count has not arrived says Replies", waiting?.words.text.string == "Replies" && counted?.words.text.string == "5 replies"))
+        checks.append(("a pill keeps its height when its count and avatars arrive", waiting != nil && waiting?.size.height == counted?.size.height))
         return checks
     }
 }

@@ -73,6 +73,21 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
     var knownThreads = Set<String>()
     var threadParents: [String: String] = [:]
     var threadCreations: [String: Task<RavenChannel, Error>] = [:]
+    /// Reply counts for thread roots on screen; see `ThreadSummaryLoading`.
+    var threadSummaries = ThreadSummaryBook()
+    /// Roots waiting for a summary request, newest wish last.
+    var threadSummaryBacklog: [(threadID: String, rootAuthor: String)] = []
+    var threadSummaryRequests = 0
+    var threadSummaryNotice: Task<Void, Never>?
+    /// Unread replies per thread the reader takes part in, from
+    /// `get_unread_threads`; nil until the first answer.
+    var threadUnread: [String: Int]?
+    /// When the last read began, answered or not: a failing read waits as
+    /// long as a good answer stays fresh.
+    var threadUnreadAskedAt: Date?
+    var threadUnreadTask: Task<Void, Never>?
+    /// An event said the counts changed while a read was out.
+    var threadUnreadStale = false
     private let timestamps: MessageTimestampFormatter
     private var timestampEnvironmentObservation: TimestampEnvironmentObservation?
     private var messageDocuments = MessageDocumentCache()
@@ -106,6 +121,9 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
             // A revocation withdraws private content from memory at once; the
             // durable purge belongs to the caller that owns the store write.
             for id in historyChannels(under: added) { memoryMessages.removeValue(forKey: id) }
+            // Counts and members of threads in a conversation the reader
+            // lost go too; roots still on screen ask again.
+            if !added.isEmpty { forgetThreadSummaries() }
             // Rooms follow access both ways: a conversation whose access
             // returns while a window shows it joins its room again, instead
             // of staying silent until the socket reconnects.
@@ -261,7 +279,8 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
             }
         }
     }
-    private func read(_ method: String, _ arguments: [String: JSONValue] = [:]) async throws -> JSONValue {
+    /// A read RPC, or the self-check fixture's answer when one is set.
+    func read(_ method: String, _ arguments: [String: JSONValue] = [:]) async throws -> JSONValue {
         if let readRPC { return try await readRPC(method, arguments) }
         return try await client.rpc(method, arguments: arguments)
     }
@@ -356,9 +375,15 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
         statusAttention = attention
         NotificationCenter.default.post(name: .sessionStatusAttentionChanged, object: self)
     }
+    /// The local shape of the thread under `root`, titled with the name of
+    /// whoever started it. Once the thread exists, opening it needs no
+    /// further server round trip.
+    func localThreadChannel(root: RavenMessage) -> RavenChannel {
+        RavenChannel(raw: .object(["name": .string(root.id), "channel_name": .string("Thread · \(authorName(root))"), "is_thread": .bool(true), "parent_channel_id": .string(root.channelID)]))
+    }
     func threadChannel(for message: RavenMessage) async throws -> RavenChannel {
         guard !stopped, !revokedChannels.contains(message.channelID) else { throw AppError.message("This conversation is no longer accessible.") }
-        func channel() -> RavenChannel { threadParents[message.id] = message.channelID; return RavenChannel(raw: .object(["name": .string(message.id), "channel_name": .string("Thread · \(authorName(message))"), "is_thread": .bool(true), "parent_channel_id": .string(message.channelID)])) }
+        func channel() -> RavenChannel { threadParents[message.id] = message.channelID; return localThreadChannel(root: message) }
         if message.raw["is_thread"].bool || knownThreads.contains(message.id) { return channel() }
         if let task = threadCreations[message.id] { return try await task.value }
         let task = Task { @MainActor in
@@ -591,9 +616,12 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
         }
         if payload["doctype"].string == "Raven User" { userNames.removeAll(); directory.removeAll(); directoryVersion += 1; userPreferences = nil; avatars.removeAll(); avatarLastUse.removeAll(); avatarFailures.removeAll(); avatarRequests.subtract(avatarQueue); avatarQueue.removeAll() }
         // A live socket is the evidence an earlier 403/404 is stale, so
-        // presence refreshes resume without waiting for a re-login.
-        if name == "connect" { realtimeLive = true; avatarFailures.removeAll(); presenceUnavailable = false; presenceFailedAt = nil; updateRooms(); state = readOnly ? StatusLocalization.text(.maintenance) : StatusLocalization.text(.live) }
-        if name == "disconnect" || name == "error" { realtimeLive = false; ensureRealtime(); state = StatusLocalization.text(.realtimeUnavailable) }
+        // presence refreshes resume without waiting for a re-login, and a
+        // site that lacked thread counts is asked again.
+        if name == "connect" { realtimeLive = true; avatarFailures.removeAll(); presenceUnavailable = false; presenceFailedAt = nil; threadSummaries.connectionReturned(); updateRooms(); state = readOnly ? StatusLocalization.text(.maintenance) : StatusLocalization.text(.live) }
+        if name == "disconnect" || name == "error" { realtimeLive = false; threadSummaries.connectionBroke(); ensureRealtime(); state = StatusLocalization.text(.realtimeUnavailable) }
+        if name == "thread_reply" { applyThreadReply(payload) }
+        if name == "raven:unread_thread_count_updated" { refreshThreadUnread(force: true) }
         if name == "raven_mention", let channel = payload["channel_id"].string, mentionedChannels.count < 512 { mentionedChannels.insert(channel) }
         if ["message_deleted", "disconnect"].contains(name) { generation += 1 }
         if name == "message_deleted" {
@@ -628,7 +656,7 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
                 do { try await self.refresh(); self.ensureRealtime() } catch { self.fail(error) }
                 for channel in Set(self.interests.values) {
                     guard !Task.isCancelled, !self.stopped else { return }
-                    try? await self.load(channelID: channel)
+                    _ = try? await self.load(channelID: channel)
                 }
                 if NSApp.isActive { await self.flush() }
             }
@@ -636,17 +664,24 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
             for channel in pending { await self.deliverNotification(channelID: channel) }
         }
     }
-    func load(channelID: String, olderThan: String? = nil, anchor: String? = nil) async throws {
-        if demo { notify(); return }
+    /// Messages in one page of history, as `load` asks for them.
+    static let historyPageSize = 100
+    /// Reads a page of `channelID`'s history into the cache. False when the
+    /// page was dropped unwritten: the account or the channel's access
+    /// changed meanwhile, or a deletion or a disconnect made the page
+    /// suspect. The cache then says nothing new about the history.
+    @discardableResult
+    func load(channelID: String, olderThan: String? = nil, anchor: String? = nil) async throws -> Bool {
+        if demo { notify(); return true }
         let epoch = generation
         let access = channelAccessEpoch(channelID)
-        var args: [String: JSONValue] = ["channel_id": .string(channelID), "limit": .number(100), "update_last_visit": .bool(false)]
+        var args: [String: JSONValue] = ["channel_id": .string(channelID), "limit": .number(Double(Self.historyPageSize)), "update_last_visit": .bool(false)]
         var method = "raven.api.chat_stream.get_messages"
         if let olderThan { method = "raven.api.chat_stream.get_older_messages"; args["from_message"] = .string(olderThan); args.removeValue(forKey: "update_last_visit") }
         if let anchor { args["base_message"] = .string(anchor) }
         do {
             let result = try await read(method, args)
-            guard loadCanPublish(channelID, epoch: epoch, access: access) else { return }
+            guard loadCanPublish(channelID, epoch: epoch, access: access) else { return false }
             guard case .array = result["messages"] else { throw AppError.message("Unsupported message history response.") }
             // The history contract returns the caller's watermark even when
             // update_last_visit=false. Missing optional fields stay unknown.
@@ -661,7 +696,7 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
             let rows = result["messages"].array.map(RavenMessage.init(raw:)).filter { !deletedIDs.contains($0.id) && $0.channelID == channelID }
             // Recheck at the storage boundary: a revocation while the durable
             // page was read must not be followed by this page's commits.
-            guard loadCanPublish(channelID, epoch: epoch, access: access) else { return }
+            guard loadCanPublish(channelID, epoch: epoch, access: access) else { return false }
             if olderThan != nil, transcriptChannelIsEligible(channelID) {
                 recordHistoricalMessageIDs(rows.map(\.id), channelID: channelID)
             }
@@ -681,10 +716,11 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
                 }
                 if retainHistory { try await store.cacheMessages(rows) }
             }
-            guard loadCanPublish(channelID, epoch: epoch, access: access) else { return }
+            guard loadCanPublish(channelID, epoch: epoch, access: access) else { return false }
             let ordered = MessageReconciliation.merging(memoryMessages[channelID] ?? [], rows)
             memoryMessages[channelID] = olderThan == nil ? Array(ordered.suffix(1500)) : Array(ordered.prefix(1500))
             notify()
+            return true
         } catch {
             // Only a denial from the current authorization epoch is
             // authoritative. A stale denial must not purge a channel that has
@@ -1164,13 +1200,13 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
     func mutateResource(_ doctype: String, name: String, values: [String: JSONValue]?, delete: Bool = false) async throws -> JSONValue {
         guard !readOnly, !demo, !stopped else { throw AppError.message("This account is read only.") }
         do { return try await client.resource(doctype, name: name, values: values, delete: delete) }
-        catch { try? await refresh(); for channel in Set(interests.values) { try? await load(channelID: channel) }; throw error }
+        catch { try? await refresh(); for channel in Set(interests.values) { _ = try? await load(channelID: channel) }; throw error }
     }
     func mutate(_ method: String, _ args: [String: JSONValue]) async throws -> JSONValue {
         guard !readOnly, !demo, !stopped else { throw AppError.message("This account is read only.") }
         // Deliberately single attempt. An ambiguous toggle/action must be checked, never replayed.
         do { let value = try await client.rpc(method, arguments: args, mutation: true); notify(); return value }
-        catch { try? await refresh(); for channel in Set(interests.values) { try? await load(channelID: channel) }; throw error }
+        catch { try? await refresh(); for channel in Set(interests.values) { _ = try? await load(channelID: channel) }; throw error }
     }
     func loadThumbnail(_ message: RavenMessage) {
         guard message.messageType == "Image", thumbnails[message.id] == nil, !thumbnailRequests.contains(message.id), thumbnailRequests.count < 2,
@@ -1386,7 +1422,7 @@ private final class TimestampEnvironmentObservation: @unchecked Sendable {
         guard !stopped, !Task.isCancelled, !(error is CancellationError) else { return }
         state = StatusLocalization.errorDescription(error); setStatusAttention(.accountAttention); notify()
     }
-    func stop() { stopped = true; home.cancel(); sentLinkPreviews.reset(); transcriptChannelState.removeAll(); clearMessageDocuments(); timestampEnvironmentObservation = nil; setStatusAttention(nil); threadParents.removeAll(); roles.removeAll(); unreadNotificationIDs.removeAll(); (NSApp.delegate as? AppDelegate)?.updateDockBadge(); pendingFileReceipts.removeAll(); userPreferences = nil; directory.removeAll(); userNames.removeAll(); activeUsers.removeAll(); workingHours = nil; thumbnails.removeAll(); pictureSizes.removeAll(); forgetAnimatedImages(); avatars.removeAll(); generatedAvatars.removeAllObjects(); generatedChannelAvatars.removeAllObjects(); avatarLastUse.removeAll(); avatarQueue.removeAll(); avatarRequests.removeAll(); avatarWorker?.cancel(); memoryMessages.removeAll(); generation += 1; refreshTask?.cancel(); reconciliationTask?.cancel(); realtime?.disconnect(); realtime = nil; realtimeLive = false }
+    func stop() { stopped = true; home.cancel(); forgetThreadSummaries(); sentLinkPreviews.reset(); transcriptChannelState.removeAll(); clearMessageDocuments(); timestampEnvironmentObservation = nil; setStatusAttention(nil); threadParents.removeAll(); roles.removeAll(); unreadNotificationIDs.removeAll(); (NSApp.delegate as? AppDelegate)?.updateDockBadge(); pendingFileReceipts.removeAll(); userPreferences = nil; directory.removeAll(); userNames.removeAll(); activeUsers.removeAll(); workingHours = nil; thumbnails.removeAll(); pictureSizes.removeAll(); forgetAnimatedImages(); avatars.removeAll(); generatedAvatars.removeAllObjects(); generatedChannelAvatars.removeAllObjects(); avatarLastUse.removeAll(); avatarQueue.removeAll(); avatarRequests.removeAll(); avatarWorker?.cancel(); memoryMessages.removeAll(); generation += 1; refreshTask?.cancel(); reconciliationTask?.cancel(); realtime?.disconnect(); realtime = nil; realtimeLive = false }
     func shouldDeliverNotification(channelID: String) -> Bool {
         // The policy gate is a pure function of the cached rows: revocation on
         // the whole ancestry, and threads gated on their parent

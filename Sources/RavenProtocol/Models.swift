@@ -82,6 +82,10 @@ public struct RavenMessage: Codable, Sendable, Equatable, Identifiable {
     public var creation: String { raw["creation"].string ?? "" }
     public var messageType: String { raw["message_type"].string ?? "Unknown" }
     public var batchID: String? { raw["message_batch_id"].string }
+    /// Raven's "… created this thread." event, the first row of a thread on
+    /// servers that mark their System events in `json`
+    /// (`{"event": "thread_created", "user": …}`) beside the plain text.
+    public var isThreadCreation: Bool { messageType == "System" && raw["json"].nested["event"].string == "thread_created" }
     /// The user Raven shows as the author. A bot message is owned by the
     /// Frappe user the bot posts as, so the bot is the author, not the owner.
     /// Permission checks keep using `owner`.

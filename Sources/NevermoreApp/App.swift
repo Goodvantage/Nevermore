@@ -607,6 +607,8 @@ struct PendingNotificationRoute: Equatable {
             // fixture keeps its own thread data.
             if !selfCheck {
                 let replies = ["<p>Threads open in the inspector beside the conversation, or in their own window.</p>", "<p>Replies stay in the thread, so the channel stays readable.</p>"]
+                // Raven opens a thread with an event naming who started it.
+                try await session.store.cacheMessages([RavenMessage(raw: .object(["name": .string("demo-thread-created"), "channel_id": .string("demo-2"), "owner": .string("morgan@example.com"), "creation": .string("2026-11-07 10:49:30.000000"), "text": .string("Morgan Lee created this thread."), "message_type": .string("System"), "json": .string(#"{"event": "thread_created", "user": "morgan@example.com"}"#)]))])
                 for (i, body) in replies.enumerated() {
                     try await session.store.cacheMessages([RavenMessage(raw: .object(["name": .string("demo-thread-\(i)"), "channel_id": .string("demo-2"), "owner": .string(i == 0 ? "morgan@example.com" : "alex@example.com"), "creation": .string("2026-11-07 10:5\(i):00.000000"), "text": .string(body), "message_type": .string("Text")]))])
                 }

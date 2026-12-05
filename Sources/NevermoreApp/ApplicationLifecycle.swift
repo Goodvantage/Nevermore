@@ -5,25 +5,26 @@ import NevermoreCore
     /// Wait only for local persistence, not server delivery or socket shutdown.
     func persistDraftsBeforeQuitting() async throws {
         let live = Array(windows)
-        guard !live.contains(where: { $0.draftEncodingFailure != nil }) && !sessions.contains(where: { !$0.stopped && !$0.invalidDraftChannels.isEmpty }) else { throw AppError.message("Some composer content could not be saved. Copy or correct that text before quitting; Nevermore will stay open.") }
+        guard !live.contains(where: { $0.hasDraftEncodingFailure }) && !sessions.contains(where: { !$0.stopped && !$0.invalidDraftChannels.isEmpty }) else { throw AppError.message("Some composer content could not be saved. Copy or correct that text before quitting; Nevermore will stay open.") }
         for controller in live {
             if controller.activeComposer.hasMarkedText() {
                 controller.activeComposer.unmarkText()
                 controller.persistActiveDraft()
             }
             controller.cancelPromisedFiles()
+            controller.threadInspector?.replyField.prepareForQuit()
         }
-        for controller in live { await controller.saveTask?.value }
+        for controller in live { await controller.awaitDraftSaves() }
         let deadline = Date().addingTimeInterval(30)
         while sessions.contains(where: { !$0.stopped && (!$0.preparingChannels.isEmpty || !$0.acceptingChannels.isEmpty || !$0.unpersistedDraftRevisions.isEmpty) }) {
-            guard !live.contains(where: { $0.draftEncodingFailure != nil }) && !sessions.contains(where: { !$0.stopped && !$0.invalidDraftChannels.isEmpty }) else { throw AppError.message("Some composer content could not be saved. Nevermore will stay open so you can recover it.") }
+            guard !live.contains(where: { $0.hasDraftEncodingFailure }) && !sessions.contains(where: { !$0.stopped && !$0.invalidDraftChannels.isEmpty }) else { throw AppError.message("Some composer content could not be saved. Nevermore will stay open so you can recover it.") }
             if sessions.contains(where: { !$0.stopped && !$0.draftPersistenceFailures.isEmpty }) { throw AppError.message("A draft could not be saved. Nevermore will stay open so you can recover your text.") }
             guard Date() < deadline else { throw AppError.message("A message is still being saved to the local outbox. Keep Nevermore open and try quitting again after it finishes.") }
             try await Task.sleep(for: .milliseconds(5))
         }
         // Local send acceptance/IME commitment can enqueue a final draft update.
-        for controller in live { await controller.saveTask?.value }
-        guard !live.contains(where: { $0.draftEncodingFailure != nil }) && !sessions.contains(where: { !$0.stopped && !$0.invalidDraftChannels.isEmpty }) else { throw AppError.message("Some composer content could not be saved. Nevermore will stay open so you can recover it.") }
+        for controller in live { await controller.awaitDraftSaves() }
+        guard !live.contains(where: { $0.hasDraftEncodingFailure }) && !sessions.contains(where: { !$0.stopped && !$0.invalidDraftChannels.isEmpty }) else { throw AppError.message("Some composer content could not be saved. Nevermore will stay open so you can recover it.") }
         if sessions.contains(where: { !$0.stopped && !$0.draftPersistenceFailures.isEmpty }) {
             throw AppError.message("A draft could not be saved. Nevermore will stay open so you can recover or retry your text.")
         }

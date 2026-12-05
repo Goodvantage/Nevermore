@@ -121,6 +121,7 @@ extension ConversationWindow {
         transcript.linkTextAttributes = Self.transcriptLinkAttributes
         updateEmptyState(for: theme)
         home.applyTheme()
+        threadInspector?.applyTheme()
         // Switching between two light (or two dark) themes changes no
         // appearance, so nothing invalidates views that resolved a dynamic
         // theme color; redraw them explicitly.

@@ -9,6 +9,9 @@ extension NSAttributedString.Key {
     static let nevermoreAvatar = NSAttributedString.Key("Nevermore.Avatar")
     /// Marks a day divider label; the transcript draws its rule and pill.
     static let nevermoreDayDivider = NSAttributedString.Key("Nevermore.DayDivider")
+    /// Marks the divider under a thread's root ("3 replies"), drawn as a
+    /// label on a rule and never taken for a day by the floating day pill.
+    static let nevermoreLeadDivider = NSAttributedString.Key("Nevermore.LeadDivider")
     /// One reaction; the value is true when it includes the reader's.
     static let nevermoreReactionChip = NSAttributedString.Key("Nevermore.ReactionChip")
     /// Short time of a message shown without a header, drawn in the avatar
@@ -136,6 +139,14 @@ struct TranscriptMetrics: Equatable {
         NSAttributedString(string: label + "\n", attributes: [.font: secondaryFont(metrics, weight: .semibold), .foregroundColor: NSColor.themeSecondaryText, .nevermoreReadingControl: true, .nevermoreDayDivider: true, .paragraphStyle: centered(metrics, before: metrics.compact ? 8 : 12, after: metrics.compact ? 4 : 8)])
     }
 
+    /// The divider between a thread's root and its replies ("3 replies"): a
+    /// label on a rule, as the unread divider is. In a pill, like a day's,
+    /// it read as a control; the thread pill that opens a thread says the
+    /// same words.
+    static func leadDivider(_ label: String, metrics: TranscriptMetrics) -> NSAttributedString {
+        NSAttributedString(string: label + "\n", attributes: [.font: secondaryFont(metrics, weight: .semibold), .foregroundColor: NSColor.themeSecondaryText, .nevermoreReadingControl: true, .nevermoreLeadDivider: true, .paragraphStyle: centered(metrics, before: metrics.compact ? 8 : 12, after: metrics.compact ? 4 : 8)])
+    }
+
     /// The small "(edited)" after an edited message's text, as Raven's web
     /// client shows it. After a block such as code it takes its own line.
     static func editedMark(afterLineBreak: Bool, metrics: TranscriptMetrics) -> NSAttributedString {
@@ -253,7 +264,7 @@ struct TranscriptMetrics: Equatable {
     static func attachmentLink(for messageID: String) -> URL? { messageLink(scheme: "nevermore-attachment", messageID: messageID) }
 
     static let threadScheme = "nevermore-thread"
-    /// A click on a thread root's View Thread pill opens that thread; the
+    /// A click on a thread root's pill opens that thread; the
     /// message id travels in the link, as an attachment's does.
     static func threadLink(for messageID: String) -> URL? { messageLink(scheme: threadScheme, messageID: messageID) }
 
@@ -314,7 +325,7 @@ extension TranscriptView {
         // Per attribute, not per run: font fallback splits "👍 2" into an
         // emoji run and a text run, which must still make one chip.
         let text = storage.string as NSString
-        for key in [NSAttributedString.Key.nevermoreDayDivider, .nevermoreUnreadDivider] {
+        for key in [NSAttributedString.Key.nevermoreDayDivider, .nevermoreLeadDivider, .nevermoreUnreadDivider] {
             storage.enumerateAttribute(key, in: visible) { value, range, _ in
                 guard value as? Bool == true else { return }
                 var label = range
@@ -323,8 +334,11 @@ extension TranscriptView {
                 let rect = labelRect(label)
                 guard rect.insetBy(dx: -4000, dy: -12).intersects(dirtyRect) else { return }
                 let y = rect.midY.rounded() + 0.5
-                if key == .nevermoreUnreadDivider {
-                    drawRule(y: y, from: left, to: right, gap: rect.insetBy(dx: -10, dy: 0), color: NSColor.themeAlert.withAlphaComponent(0.55))
+                // The unread and reply dividers are labels on a rule; only a
+                // day's label sits in a pill.
+                if key != .nevermoreDayDivider {
+                    let color = key == .nevermoreUnreadDivider ? NSColor.themeAlert.withAlphaComponent(0.55) : .separatorColor
+                    drawRule(y: y, from: left, to: right, gap: rect.insetBy(dx: -10, dy: 0), color: color)
                     return
                 }
                 let pill = rect.insetBy(dx: -12, dy: -4)

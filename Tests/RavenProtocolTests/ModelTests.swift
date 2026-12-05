@@ -14,6 +14,18 @@ import Testing
     #expect(raw["is_reply"].bool)
     #expect(try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(raw)) == raw)
 }
+@Test func threadCreationIsTheSystemEventRavenMarksInJSON() throws {
+    func message(_ wire: String) throws -> RavenMessage { RavenMessage(raw: try JSONDecoder().decode(JSONValue.self, from: Data(wire.utf8))) }
+    // Frappe sends the JSON field as text; an object is read the same way.
+    #expect(try message(#"{"message_type":"System","text":"Ada created this thread.","json":"{\"event\": \"thread_created\", \"user\": \"ada@example.com\"}"}"#).isThreadCreation)
+    #expect(try message(#"{"message_type":"System","json":{"event":"thread_created"}}"#).isThreadCreation)
+    #expect(try !message(#"{"message_type":"System","text":"Ada joined.","json":"{\"event\": \"user_joined\"}"}"#).isThreadCreation)
+    // Servers that write only the text, and ordinary messages, which keep
+    // their editor document in the same field.
+    #expect(try !message(#"{"message_type":"System","text":"Ada created this thread."}"#).isThreadCreation)
+    #expect(try !message(#"{"message_type":"Text","json":"{\"event\": \"thread_created\"}"}"#).isThreadCreation)
+}
+
 @Test func accountIdentityIsNotWorkspaceOrServerMessageID() throws {
     let origin = URL(string: "https://same.example")!
     let one = Account(origin: origin, user: "one", siteName: "internal", clientID: "client")

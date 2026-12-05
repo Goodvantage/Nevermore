@@ -78,6 +78,8 @@ public enum RavenEndpoints {
         "raven.api.reactions.most_used_reactions",
         "raven.api.threads.create_thread",
         "raven.api.threads.get_all_threads",
+        // GET; the reply count and members a thread root shows (Raven 3.2).
+        "raven.api.threads.get_thread_details",
         "raven.api.search.sqlite_search",
         "raven.api.search.get_channel_files",
         "raven.api.notifications.get_notifications",
@@ -109,6 +111,7 @@ public enum RavenEndpoints {
         "message_created", "message_edited", "message_deleted",
         "message_reacted", "message_saved",
         "raven:unread_channel_count_updated", "raven:unread_thread_count_updated",
+        "thread_reply",
         "raven_mention", "raven_reaction_notification",
         "raven_channel_typers", "raven:user_active_state_updated",
         "raven_scheduled_message_updated",

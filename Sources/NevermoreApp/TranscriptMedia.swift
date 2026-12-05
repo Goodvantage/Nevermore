@@ -177,16 +177,37 @@ import RavenProtocol
         return line(attachment, attributes: attributes, newLine: newLine, afterText: afterText)
     }
 
-    /// The View Thread pill under a message that started a thread, where
-    /// Raven's web client shows a button: threads are otherwise invisible
-    /// in the transcript. Not part of the message, its line included, so
-    /// copies and printouts leave it out.
-    static func threadPill(link: URL, metrics: TranscriptMetrics, afterText: Bool) -> NSAttributedString {
+    /// The most participants a thread pill shows as avatars.
+    nonisolated static let threadAvatarLimit = 3
+
+    /// The pill under a message that started a thread, where Raven's web
+    /// client shows one: the people taking part and "3 replies", or "View
+    /// Thread" until the count is known. Replies the reader has not seen
+    /// add "2 new" in the accent color; a thread that is read stays quiet.
+    /// `isOpen` marks the thread shown beside the conversation. Not part of
+    /// the message, its line included, so copies and printouts leave it out.
+    static func threadPill(link: URL, summary: ThreadSummary?, unread: Int?, participantNames: [String], avatars: [NSImage], isOpen: Bool, metrics: TranscriptMetrics, afterText: Bool) -> NSAttributedString {
         let attachment = NSTextAttachment()
-        attachment.attachmentCell = ThreadPillCell(metrics: metrics)
-        let output = NSMutableAttributedString(attributedString: line(attachment, attributes: [.link: link, .toolTip: "Open this thread"], newLine: true, afterText: afterText))
+        let newReplies = summary == nil ? 0 : max(0, unread ?? 0)
+        // Without unread state (an older site, the demo) the pill keeps the
+        // accent, as before counts existed.
+        let quiet = summary != nil && unread != nil && newReplies == 0
+        attachment.attachmentCell = ThreadPillCell(title: summary?.title, newReplies: newReplies, quiet: quiet, avatars: summary == nil ? [] : Array(avatars.prefix(threadAvatarLimit)), isOpen: isOpen,
+                                                   spokenLabel: threadPillLabel(summary: summary, newReplies: newReplies, names: participantNames), metrics: metrics)
+        let tip = isOpen ? "This thread is open beside the conversation" : summary.map { $0.replyCount > 0 ? "Read the replies and reply in the thread" : "Reply in the thread" } ?? "Open this thread"
+        let output = NSMutableAttributedString(attributedString: line(attachment, attributes: [.link: link, .toolTip: tip], newLine: true, afterText: afterText))
         output.addAttribute(.nevermoreReadingControl, value: true, range: NSRange(location: 0, length: output.length))
         return output
+    }
+
+    /// What VoiceOver reads for a thread pill: the avatars are pictures of
+    /// names it cannot see.
+    nonisolated static func threadPillLabel(summary: ThreadSummary?, newReplies: Int, names: [String]) -> String {
+        guard let summary else { return "Thread, replies" }
+        var parts = ["Thread", summary.title]
+        if newReplies > 0 { parts.append("\(newReplies) new") }
+        if !names.isEmpty { parts.append(ListFormatter.localizedString(byJoining: names)) }
+        return parts.joined(separator: ", ")
     }
 
     /// A link preview as a card under the message. It is not part of the
@@ -376,15 +397,35 @@ final class LinkPreviewCardCell: TranscriptCardCell {
 final class ThreadPillCell: TranscriptCardCell {
     nonisolated let words: TextBlock
     private let symbol: NSImage?
+    private let avatars: [NSImage]
+    /// The thread is open beside the conversation.
+    let isOpen: Bool
     nonisolated let size: NSSize
+    private nonisolated let avatarDiameter: CGFloat
     private nonisolated static let horizontalPadding: CGFloat = 10, verticalPadding: CGFloat = 4, symbolGap: CGFloat = 5
+    /// How much of each avatar the next one covers.
+    private nonisolated static let avatarOverlap: CGFloat = 0.3
 
-    init(metrics: TranscriptMetrics) {
-        words = TextBlock("View Thread", font: .systemFont(ofSize: metrics.detailSize, weight: .medium), color: .themeAccentText, maximumLines: 1, truncation: .byClipping)
-        symbol = TranscriptStyle.tintedSymbol("bubble.left.and.text.bubble.right", label: "Thread", pointSize: metrics.detailSize, color: .themeAccentText)
+    /// `title` nil, while the count has not arrived or the site has none,
+    /// reads "Replies" with the thread symbol; a count shows the
+    /// participants' avatars instead, as Slack and Raven's web client do.
+    /// `quiet` draws a thread with nothing new in the secondary color.
+    /// `spokenLabel` is what VoiceOver reads for the drawn words and avatars.
+    init(title: String?, newReplies: Int, quiet: Bool, avatars: [NSImage], isOpen: Bool, spokenLabel: String, metrics: TranscriptMetrics) {
+        let text = title.map { newReplies > 0 ? "\($0) · \(newReplies) new" : $0 } ?? "Replies"
+        let emphasis: NSFont.Weight = isOpen || newReplies > 0 ? .semibold : .medium
+        words = TextBlock(text, font: .systemFont(ofSize: metrics.detailSize, weight: emphasis), color: quiet && !isOpen ? .themeSecondaryText : .themeAccentText, maximumLines: 1, truncation: .byClipping)
+        self.avatars = avatars
+        self.isOpen = isOpen
+        symbol = avatars.isEmpty ? TranscriptStyle.tintedSymbol("bubble.left.and.text.bubble.right", label: "Thread", pointSize: metrics.detailSize, color: quiet && !isOpen ? .themeSecondaryText : .themeAccentText) : nil
+        avatarDiameter = ceil(words.lineHeight + 2)
+        let avatarWidth = avatars.isEmpty ? 0 : avatarDiameter * (1 + CGFloat(avatars.count - 1) * (1 - Self.avatarOverlap)) + Self.symbolGap + 1
         let symbolWidth = symbol.map { ceil($0.size.width) + Self.symbolGap } ?? 0
-        size = NSSize(width: Self.horizontalPadding * 2 + symbolWidth + ceil(words.text.size().width), height: ceil(words.lineHeight + Self.verticalPadding * 2))
-        super.init(maximumWidth: size.width, label: "View Thread")
+        // As tall without avatars as with them: a count arriving after the
+        // first render must not push the messages below down.
+        let contentHeight = max(words.lineHeight, avatarDiameter)
+        size = NSSize(width: Self.horizontalPadding * 2 + ceil(avatarWidth) + symbolWidth + ceil(words.text.size().width), height: ceil(contentHeight + Self.verticalPadding * 2))
+        super.init(maximumWidth: size.width, label: spokenLabel)
     }
 
     nonisolated override func contentHeight(forWidth width: CGFloat) -> CGFloat { size.height }
@@ -393,10 +434,29 @@ final class ThreadPillCell: TranscriptCardCell {
     override func cellSize() -> NSSize { size }
 
     override func drawContent(in rect: NSRect) {
+        if isOpen {
+            // The open thread's pill is tinted like a selected row.
+            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: TranscriptMedia.cornerRadius - 0.5, yRadius: TranscriptMedia.cornerRadius - 0.5)
+            NSColor.themeAccent.withAlphaComponent(0.14).setFill(); path.fill()
+            NSColor.themeAccent.withAlphaComponent(0.45).setStroke(); path.lineWidth = 1; path.stroke()
+        }
         var x = rect.minX + Self.horizontalPadding
         if let symbol {
             symbol.draw(in: NSRect(x: x, y: rect.midY - symbol.size.height / 2, width: symbol.size.width, height: symbol.size.height), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             x += ceil(symbol.size.width) + Self.symbolGap
+        }
+        if !avatars.isEmpty {
+            // Drawn right to left, so each avatar's ring covers the edge of
+            // the one before it.
+            let step = avatarDiameter * (1 - Self.avatarOverlap)
+            for (index, avatar) in avatars.enumerated().reversed() {
+                let frame = NSRect(x: x + CGFloat(index) * step, y: rect.midY - avatarDiameter / 2, width: avatarDiameter, height: avatarDiameter)
+                // Cropped to its middle, as every other avatar is.
+                ProfilePhoto.draw(avatar, in: frame)
+                let ring = NSBezierPath(ovalIn: frame.insetBy(dx: -0.75, dy: -0.75)); ring.lineWidth = 1.5
+                TranscriptMedia.cardFill(hovered: true).setStroke(); ring.stroke()
+            }
+            x += avatarDiameter + CGFloat(avatars.count - 1) * step + Self.symbolGap + 1
         }
         words.draw(at: NSPoint(x: x, y: rect.midY - words.lineHeight / 2), width: max(1, rect.maxX - x))
     }
